@@ -276,7 +276,7 @@ E:\media\tvshows\Show Name\Season 01\Show Name S01E01.mkv</code></pre></div>
 <tr><td><code>/status</code></td><td>Services, downloads, pending requests and disk space</td></tr>
 <tr><td><code>/downloading</code></td><td>Progress, speed, time left and who asked for it, with a button to refresh</td></tr>
 <tr><td><code>/search dune</code></td><td>Matching titles with rating, genres and summary, and buttons to request them</td></tr>
-<tr><td><code>/requests</code></td><td>Recent requests and their download progress, with buttons to approve or decline</td></tr>
+<tr><td><code>/requests</code></td><td>Recent requests and their download progress, with buttons to approve, decline or search again</td></tr>
 <tr><td><code>/library</code>, <code>/library dune</code></td><td>Everything on the server, or one title: who requested it, when it was added and its subtitles, with links to Jellyfin</td></tr>
 <tr><td><code>/recent</code>, <code>/upcoming</code></td><td>What was just added, and what comes out in the next 14 days</td></tr>
 <tr><td><code>/watching</code></td><td>Who is watching what</td></tr>
@@ -290,7 +290,7 @@ E:\media\tvshows\Show Name\Season 01\Show Name S01E01.mkv</code></pre></div>
 <li>Tap <b>Request this movie</b>. For a show, tap one season or all of them. The request is approved straight away.</li>
 <li>Wait for the messages: <i>Download started</i>, <i>Download finished</i>, then <i>Ready to watch</i>. Send <code>/downloading</code> to see the progress.</li>
 </ol>
-<p>If no download starts after a few minutes, open the title in Radarr or Sonarr and use <b>Interactive Search</b> to see what was found and why it was rejected.</p>
+<p>If no download starts within 30 minutes, the bot says so and offers a <b>Search again</b> button. You can also open the title in Radarr or Sonarr and use <b>Interactive Search</b> to see what was found and why it was rejected.</p>
 <div class="note"><b>Who can use it:</b> only the chats in <code>TELEGRAM_CHAT_ID</code>, separated by commas. Anyone whose private chat is listed can also request, approve, decline, search for subtitles and scan Jellyfin. For a group, everyone can use the commands, but only the user IDs in <code>TELEGRAM_ADMIN_IDS</code> can press those buttons.</div>
 <div class="note warn"><b>Keep the token private.</b> Anyone who has it can control your bot. If it leaks, send <code>/revoke</code> to BotFather and put the new token in <code>.env</code>.</div>
 <p>The bot runs on this PC, so it can't warn you while the PC is off. It tells you how long the server was offline after the next start.</p>
@@ -344,6 +344,15 @@ E:\media\tvshows\Show Name\Season 01\Show Name S01E01.mkv</code></pre></div>
 <p>Check that you used the service name instead of <code>localhost</code>, that the port is right, and that Allowed Hosts includes the service name.</p>
 <h3>A request is approved but never downloads</h3>
 <p>In Seerr, go to <i>Settings &gt; Services</i>, edit Radarr and Sonarr, and check that <b>Default Server</b> is on for both. Without a default, Seerr approves the request but doesn't send it anywhere.</p>
+<h3>No download is found for a request</h3>
+<p>The request stays approved and nothing downloads. Common reasons are that the film isn't out on disc or streaming yet, that no indexer has it, or that every result was rejected for its quality, name or lack of seeders.</p>
+<p>Radarr and Sonarr search once when the title is added. After that they only check newly posted releases, so they can miss one that was already there.</p>
+<p>The Telegram bot tells you when an approved request has no download after 30 minutes. Tap <b>Search again</b> in that message or in <code>/requests</code> to repeat the full search. If that finds nothing:</p>
+<ol>
+<li>Open the title in Radarr or Sonarr and use <b>Interactive Search</b>. It lists every result and why it was rejected.</li>
+<li>If results are rejected for their quality, choose a wider quality profile for the title, such as <i>HD - 720p/1080p</i>, and search again.</li>
+<li>If there are no results, add more indexers in Prowlarr, or wait for a release.</li>
+</ol>
 <h3>The Telegram bot doesn't answer</h3>
 <p>Run <code>docker logs telegram-bot --tail 20</code>. <i>401 Unauthorized</i> means the token is wrong, and <i>ignored message from chat</i> shows an ID that isn't in <code>TELEGRAM_CHAT_ID</code>. If new commands are missing from the menu, restart your Telegram app.</p>
 <h3>New files don't appear in Jellyfin</h3>

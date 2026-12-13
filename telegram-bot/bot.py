@@ -1,7 +1,7 @@
 """Telegram bot for the media stack: sends notifications and answers status commands.
 
-Admins can also create, approve and decline Seerr requests, start a subtitle search in
-Bazarr and scan the Jellyfin library. The bot itself only starts that scan, after an
+Admins can also create, approve and decline Seerr requests, start searches in Radarr,
+Sonarr and Bazarr, and scan the Jellyfin library. The bot itself only starts that scan, after an
 import. It changes nothing else. Standard library only.
 """
 
@@ -31,6 +31,9 @@ STATE_FILE = "/state/state.json"
 POLL_SECONDS = 30
 BOOT_GRACE = 180  # how long services get to come up before the start message is sent
 OFFLINE_AFTER = 300  # a gap this long between polls means the PC was off or asleep
+SEARCH_WAIT = 1800  # how long an approved request may go without a download before the alert
+RETRY_WAIT = 300  # the same, after someone presses "Search again"
+SEARCH_CHECK = 120  # seconds between those checks
 SCAN_WAIT = 600  # how long Jellyfin gets to list a new import before it is announced anyway
 GROUP_QUIET = 60  # wait for the rest of a season before announcing it
 MAX_ROWS = 10
@@ -654,7 +657,59 @@ def cmd_search(query):
 REQUEST_STATUS = {1: "pending", 2: "approved", 3: "declined", 4: "failed", 5: "completed"}
 
 
-def request_progress(request, active):
+RETRIED = set()  # IDs of requests searched again from Telegram, for the monitor to re-arm
+
+
+def search_problem(request, queued):
+    """Why an approved request is not downloading, or None if nothing is wrong.
+
+    queued: describe() results for everything in the Radarr and Sonarr queues.
+    Returns kind ("unsent", "unreleased" or "missing"), text, and for "missing" the
+    Radarr or Sonarr commands that search again.
+    """
+    if request["status"] != 2 or request["media"]["status"] == 5:
+        return None
+    tmdb_id = request["media"]["tmdbId"]
+    mine = [i for i in queued if i["type"] == request["type"] and i["tmdb"] == tmdb_id]
+    if request["type"] == "movie":
+        if mine:
+            return None
+        movie = next(iter(api("Radarr", "/api/v3/movie", tmdbId=tmdb_id)), None)
+        if not movie:
+            return {"kind": "unsent", "text": "Not in Radarr. Check Default Server in Seerr", "commands": []}
+        if movie.get("hasFile"):
+            return None
+        if not movie.get("isAvailable"):
+            now = datetime.now(timezone.utc)
+            dates = [parse_time(movie[f]) for f in ("digitalRelease", "physicalRelease") if movie.get(f)]
+            soon = min((d for d in dates if d > now), default=None)
+            text = "Not released yet" + (f", expected {soon:%d %b %Y}" if soon else "")
+            return {"kind": "unreleased", "text": text, "commands": []}
+        command = {"name": "MoviesSearch", "movieIds": [movie["id"]]}
+        return {"kind": "missing", "text": "No download found", "commands": [("Radarr", command)]}
+
+    series = next((s for s in api("Sonarr", "/api/v3/series") if s.get("tmdbId") == tmdb_id), None)
+    if not series:
+        return {"kind": "unsent", "text": "Not in Sonarr. Check Default Server in Seerr", "commands": []}
+    wanted = {s["seasonNumber"] for s in request.get("seasons") or []}
+    wanted -= {number for info in mine for number in info["seasons"]}
+    missing, unaired = [], []
+    for season in series["seasons"]:
+        # episodeCount only counts monitored episodes that have aired.
+        stats = season.get("statistics") or {}
+        if season["seasonNumber"] in wanted and not stats.get("episodeFileCount"):
+            (missing if stats.get("episodeCount") else unaired).append(season["seasonNumber"])
+    if missing:
+        commands = [
+            ("Sonarr", {"name": "SeasonSearch", "seriesId": series["id"], "seasonNumber": n}) for n in missing
+        ]
+        return {"kind": "missing", "text": f"No download found for {season_label(missing)}", "commands": commands}
+    if unaired:
+        return {"kind": "unreleased", "text": f"Not aired yet: {season_label(unaired)}", "commands": []}
+    return None
+
+
+def request_progress(request, active, problem):
     """Where a request stands. active: (describe() result, torrent) for unfinished downloads."""
     if request["status"] != 2:
         return REQUEST_STATUS.get(request["status"], "?").capitalize()
@@ -668,9 +723,12 @@ def request_progress(request, active):
         elif seasons & set(info["seasons"]):
             label = ", ".join(f"S{n:02}" for n in info["seasons"])
             parts.append(f"{label} {torrent['progress']:.0%}")
+    parts = ["Downloading: " + ", ".join(sorted(parts))] if parts else []
+    if problem:
+        parts.append(("🔍 " if problem["kind"] == "missing" else "⏳ ") + problem["text"])
     if parts:
-        return "Downloading: " + ", ".join(sorted(parts))
-    return {4: "Partly available", 5: "Available"}.get(request["media"]["status"], "Approved, not downloading")
+        return "\n".join(parts)
+    return {4: "Partly available", 5: "Available"}.get(request["media"]["status"], "Approved")
 
 
 def cmd_requests(_):
@@ -690,9 +748,16 @@ def cmd_requests(_):
     for number, request in enumerate(latest, 1):
         if request["status"] == 1:
             buttons.append(decision_buttons(request["id"], f" {number}"))
+        problem = None
+        try:
+            problem = search_problem(request, known.values())
+        except ServiceError as error:
+            log(error)
+        if problem and problem["commands"]:
+            buttons.append([(f"🔄 Search again {number}", f"retry:{request['id']}")])
         items.append(
             f"{number}. {request_line(request)}\n👤 {escape(requester(request))} · "
-            f"🕒 {short_time(request['createdAt'])}\n📊 {request_progress(request, active)}"
+            f"🕒 {short_time(request['createdAt'])}\n📊 {escape(request_progress(request, active, problem))}"
         )
     details = [(str(n), f"pick:{r['type']}:{r['media']['tmdbId']}") for n, r in enumerate(latest, 1)]
     text = "📝 " + bold("Recent requests") + "\n\n" + "\n\n".join(items) + "\n\nTap a number for details."
@@ -1078,6 +1143,19 @@ def press(data, message, user):
         return f"You do not have permission to do this. Your user ID: {user['id']}"
     who = user.get("first_name") or str(user["id"])
 
+    if action == "retry":
+        request = api("Seerr", f"/api/v1/request/{args[0]}")
+        queued = [describe(group) for app in INCLUDES for group in arr_queue(app).values()]
+        problem = search_problem(request, queued)
+        if not problem:
+            return "Nothing to search for: it is downloading or already here."
+        if not problem["commands"]:
+            return problem["text"]
+        for app, command in problem["commands"]:
+            api(app, "/api/v3/command", body=command)
+        RETRIED.add(request["id"])
+        log("search again", request["id"], "by user", user["id"])
+        return "Searching again. You get a message when a download starts, or in a few minutes if nothing is found."
     if action == "scan":
         api("Jellyfin", "/Library/Refresh", body={})
         log("Jellyfin scan by user", user["id"])
@@ -1176,6 +1254,7 @@ class Monitor:
         self.state.setdefault("outbox", [])
         self.state.setdefault("alerts", {})
         self.state.setdefault("groups", {})
+        self.next_search_check = 0
 
     def save(self):
         with open(STATE_FILE + ".tmp", "w") as file:
@@ -1202,13 +1281,13 @@ class Monitor:
         """Alert once when a problem lasts `after` seconds, and again when it clears.
 
         active: {key: (header, title, user, details, recovery header or None)} for
-        everything wrong now.
+        everything wrong now. Buttons and an image may follow.
         """
         alerts, now = self.state["alerts"], time.time()
-        for key, (header, title, user, details, recovery) in active.items():
+        for key, (header, title, user, details, recovery, *extra) in active.items():
             entry = alerts.setdefault(f"{prefix}:{key}", {"since": now, "sent": False})
-            if not entry["sent"] and now - entry["since"] >= after:
-                self.notify(notice(header, title, user, entry["since"], details))
+            if not entry["sent"] and now >= entry.get("due", entry["since"] + after):
+                self.notify(notice(header, title, user, entry["since"], details), *extra)
                 entry.update(sent=True, recovery=[recovery, title, user] if recovery else None)
         for full_key in [k for k in alerts if k.startswith(prefix + ":")]:
             if full_key[len(prefix) + 1 :] not in active:
@@ -1224,6 +1303,7 @@ class Monitor:
             self.check_torrents,
             self.check_history,
             self.check_imports,
+            self.check_searches,
             self.check_disk,
         ):
             try:
@@ -1476,6 +1556,44 @@ class Monitor:
                     ]
                     stuck[key] = ("⚠️ IMPORT FAILED", full_title(info), requested_by(info), details, None)
         self.alert("import", stuck, after=300)
+
+    def check_searches(self):
+        """Report approved requests that Radarr or Sonarr found no download for."""
+        now = time.time()
+        if not RETRIED and now < self.next_search_check:
+            return
+        queued = [describe(group) for app in INCLUDES for group in arr_queue(app).values()]
+        problems = {}
+        for request in requests(100):
+            problem = search_problem(request, queued)
+            if not problem:
+                continue
+            info = api("Seerr", f"/api/v1/{request['type']}/{request['media']['tmdbId']}")
+            name = info.get("title") or info.get("name") or "?"
+            year = (info.get("releaseDate") or info.get("firstAirDate") or "")[:4]
+            app = "Radarr" if request["type"] == "movie" else "Sonarr"
+            details = [("📝 Requested", full_time(request["createdAt"])), ("📊 Status", problem["text"])]
+            header, buttons = "⏳ NOT RELEASED YET", []
+            if problem["kind"] == "unreleased":
+                details.append(("🔎 Next", f"{app} downloads it once a release appears"))
+            elif problem["kind"] == "unsent":
+                header = "⚠️ REQUEST NOT SENT"
+            else:
+                header = "🔍 NO DOWNLOAD FOUND"
+                details.append(("🔧 Fix", f"{app} > open the title > Interactive Search shows why"))
+                buttons = [[("🔄 Search again", f"retry:{request['id']}")]]
+            icon = "🎬" if request["type"] == "movie" else "📺"
+            # A different kind of problem is a new alert, for example once a film is released.
+            problems[f"{request['id']}:{problem['kind']}"] = (
+                header, f"{icon} {titled(name, year)}", requester(request), details, None, buttons, poster(info)
+            )
+        for request_id in list(RETRIED):
+            RETRIED.discard(request_id)
+            self.state["alerts"][f"search:{request_id}:missing"] = {
+                "since": now, "sent": False, "due": now + RETRY_WAIT
+            }
+        self.alert("search", problems, after=SEARCH_WAIT)
+        self.next_search_check = now + SEARCH_CHECK
 
     def check_disk(self):
         free = shutil.disk_usage(MEDIA_DIR).free / 1024**3

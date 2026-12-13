@@ -106,6 +106,7 @@ The bot tells you when:
 - the server starts or comes back online, and for how long it was off
 - someone makes a request, and whether it needs approval
 - a download starts, finishes, fails or stalls for 30 minutes
+- an approved request has no download after 30 minutes, and whether it just isn't released yet
 - a movie or episode is ready to watch, or could not be imported
 - a service stops responding or recovers
 - the media drive is almost full
@@ -121,7 +122,7 @@ To set it up, fill in the API keys from [Dashboard](#dashboard) first, then:
 
 To use a group, add the bot to it and send `/start` there. Separate several IDs with commas. Everyone in an allowed chat can use every command; other chats are ignored.
 
-Admins can also approve or decline requests from the notification or `/requests`, request titles from `/search`, start a subtitle search from `/subtitles`, and scan Jellyfin from `/library`. Anyone whose private chat is in `TELEGRAM_CHAT_ID` is an admin. To choose admins yourself, for example when you only use a group, list their user IDs in `TELEGRAM_ADMIN_IDS`. If someone without permission presses a button, the bot shows them their user ID. Requests made through the bot are approved automatically and appear in Seerr under the owner's name.
+Admins can also approve or decline requests from the notification or `/requests`, request titles from `/search`, search again for a request with no download, start a subtitle search from `/subtitles`, and scan Jellyfin from `/library`. Anyone whose private chat is in `TELEGRAM_CHAT_ID` is an admin. To choose admins yourself, for example when you only use a group, list their user IDs in `TELEGRAM_ADMIN_IDS`. If someone without permission presses a button, the bot shows them their user ID. Requests made through the bot are approved automatically and appear in Seerr under the owner's name.
 
 After each import the bot has Jellyfin scan its libraries, and it sends *Ready to watch* once the title can be played.
 

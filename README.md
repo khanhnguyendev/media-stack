@@ -12,6 +12,7 @@ Jellyfin for your home network, running on Windows with Docker Desktop. Request 
 | Bazarr | Find subtitles | `http://localhost:6767` | This PC |
 | Homepage | Dashboard for everything above | `http://localhost:3000` | This PC |
 | qBittorrent | Download client | `http://localhost:5080` | This PC |
+| Telegram bot | Notifications and status commands | Telegram | Chats you allow |
 
 > **There is no VPN in this stack.** When qBittorrent runs, your public IP is visible to other peers. Only download content you have the right to download.
 
@@ -59,3 +60,31 @@ The tiles at `http://localhost:3000` need an API key from each app. Add them to 
 | `RADARR_KEY`, `SONARR_KEY`, `PROWLARR_KEY`, `BAZARR_KEY` | *Settings > General* |
 
 The layout is in `homepage/services.yaml`. CPU and memory figures are for Docker's Linux environment, not all of Windows.
+
+## Telegram bot
+
+The bot tells you when:
+
+- the server starts or comes back online, and for how long it was off
+- someone makes a request, and whether it needs approval
+- a download starts, finishes, fails or stalls for 30 minutes
+- a movie or episode is ready to watch, or could not be imported
+- a service stops responding or recovers
+- the media drive is almost full
+
+Commands: `/status`, `/downloading`, `/search <name>`, `/requests`, `/recent`, `/upcoming`, `/watching`, `/subtitles` (titles missing Vietnamese subtitles), `/disk`, `/health`, `/help`.
+
+To set it up, fill in the API keys from [Dashboard](#dashboard) first, then:
+
+1. In Telegram, send `/newbot` to [@BotFather](https://t.me/BotFather) and copy the token to `TELEGRAM_TOKEN` in `.env`.
+2. Set `COMPOSE_PROFILES=downloads,telegram` and run `docker compose up -d`.
+3. Send `/start` to your bot. It replies with your chat ID.
+4. Copy the ID to `TELEGRAM_CHAT_ID` and run `docker compose up -d` again. You should get a start message within three minutes.
+
+To use a group, add the bot to it and send `/start` there. Separate several IDs with commas. Everyone in an allowed chat can use every command; other chats are ignored.
+
+Admins can also approve or decline requests from the notification or `/requests`, and request titles from `/search`. Anyone whose private chat is in `TELEGRAM_CHAT_ID` is an admin. To choose admins yourself, for example when you only use a group, list their user IDs in `TELEGRAM_ADMIN_IDS`. If someone without permission presses a button, the bot shows them their user ID. Requests made through the bot are approved automatically and appear in Seerr under the owner's name.
+
+The bot runs on the same PC, so it cannot warn you while the PC is off. It reports the time offline after the next start. Restarting Docker Desktop also counts as a server start.
+
+After editing `telegram-bot/bot.py`, run `docker compose restart telegram-bot`.

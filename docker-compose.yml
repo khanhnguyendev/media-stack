@@ -131,6 +131,33 @@ services:
       - 6881:6881/udp
     restart: unless-stopped
 
+  # Notifications and status commands. It only makes outgoing connections, so no ports.
+  telegram-bot:
+    profiles: ["telegram"]
+    image: python:3.14-alpine
+    container_name: telegram-bot
+    command: python -u /app/bot.py
+    environment:
+      - TZ=${TZ:-UTC}
+      - LAN_IP=${LAN_IP:?Set LAN_IP in .env}
+      - TELEGRAM_TOKEN=${TELEGRAM_TOKEN:-}
+      - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID:-}
+      - TELEGRAM_ADMIN_IDS=${TELEGRAM_ADMIN_IDS:-}
+      - LOW_DISK_GB=${LOW_DISK_GB:-50}
+      - JELLYFIN_KEY=${JELLYFIN_KEY:-}
+      - SEERR_KEY=${SEERR_KEY:-}
+      - QBITTORRENT_KEY=${QBITTORRENT_KEY:-}
+      - RADARR_KEY=${RADARR_KEY:-}
+      - SONARR_KEY=${SONARR_KEY:-}
+      - PROWLARR_KEY=${PROWLARR_KEY:-}
+      - BAZARR_KEY=${BAZARR_KEY:-}
+    volumes:
+      - ./telegram-bot:/app:ro
+      - telegram-bot-state:/state
+      - ${MEDIA_PATH:?Set MEDIA_PATH in .env}:/media:ro
+    init: true
+    restart: unless-stopped
+
 volumes:
   jellyfin-config:
   seerr-config:
@@ -139,3 +166,4 @@ volumes:
   prowlarr-config:
   bazarr-config:
   qbittorrent-config:
+  telegram-bot-state:

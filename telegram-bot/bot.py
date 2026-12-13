@@ -1,7 +1,8 @@
 """Telegram bot for the media stack: sends notifications and answers status commands.
 
-The only changes it makes are creating, approving and declining Seerr requests, and only
-for admins. Standard library only.
+Admins can also create, approve and decline Seerr requests, start a subtitle search in
+Bazarr and scan the Jellyfin library. The bot itself only starts that scan, after an
+import. It changes nothing else. Standard library only.
 """
 
 import json
@@ -30,6 +31,7 @@ STATE_FILE = "/state/state.json"
 POLL_SECONDS = 30
 BOOT_GRACE = 180  # how long services get to come up before the start message is sent
 OFFLINE_AFTER = 300  # a gap this long between polls means the PC was off or asleep
+SCAN_WAIT = 600  # how long Jellyfin gets to list a new import before it is announced anyway
 GROUP_QUIET = 60  # wait for the rest of a season before announcing it
 MAX_ROWS = 10
 
@@ -55,18 +57,18 @@ def log(*args):
 # --- HTTP ---------------------------------------------------------------------
 
 
-def fetch(url, headers=None, body=None, timeout=15):
+def fetch(url, headers=None, body=None, timeout=15, method=None):
     data = json.dumps(body).encode() if body is not None else None
     headers = dict(headers or {})
     if data:
         headers["Content-Type"] = "application/json"
-    request = urllib.request.Request(url, data=data, headers=headers)
+    request = urllib.request.Request(url, data=data, headers=headers, method=method)
     with urllib.request.urlopen(request, timeout=timeout) as response:
         return response.read()
 
 
-def api(service, path, body=None, **params):
-    """GET, or POST when there is a body."""
+def api(service, path, body=None, method=None, **params):
+    """GET, or POST when there is a body, unless a method is given."""
     key = os.environ.get(service.upper() + "_KEY", "")
     if service == "Jellyfin":
         headers = {"Authorization": f'MediaBrowser Token="{key}"'}
@@ -77,7 +79,8 @@ def api(service, path, body=None, **params):
     # Seerr rejects "+" for spaces, so encode them as %20.
     query = "?" + urlencode(params, quote_via=quote) if params else ""
     try:
-        return json.loads(fetch(SERVICES[service][0] + path + query, headers, body))
+        raw = fetch(SERVICES[service][0] + path + query, headers, body, method=method)
+        return json.loads(raw) if raw else None
     except Exception as error:
         raise ServiceError(f"{service}: {error}") from error
 
@@ -91,12 +94,16 @@ def telegram(method, http_timeout=15, **body):
     return json.loads(raw)["result"]
 
 
-def message_body(text, buttons):
-    """buttons: rows of (label, callback data)."""
+def message_body(text, buttons, image=None):
+    """buttons: rows of (label, callback data). image: address of a picture to show on top."""
+    preview = {"is_disabled": True}
+    if image:
+        # Shown as a link preview, so the message stays a text message that can be edited.
+        preview = {"url": image, "prefer_large_media": True, "show_above_text": True}
     return {
         "text": text,
         "parse_mode": "HTML",
-        "link_preview_options": {"is_disabled": True},
+        "link_preview_options": preview,
         "reply_markup": {
             "inline_keyboard": [
                 [{"text": label, "callback_data": data} for label, data in row] for row in buttons
@@ -105,8 +112,8 @@ def message_body(text, buttons):
     }
 
 
-def send(chat_id, text, buttons=()):
-    telegram("sendMessage", chat_id=chat_id, **message_body(text, buttons))
+def send(chat_id, text, buttons=(), image=None):
+    telegram("sendMessage", chat_id=chat_id, **message_body(text, buttons, image))
 
 
 # --- Formatting ---------------------------------------------------------------
@@ -349,8 +356,69 @@ def requester(request):
     return (request.get("requestedBy") or {}).get("displayName") or "Someone"
 
 
+def poster(info):
+    path = info.get("posterPath")
+    return f"https://image.tmdb.org/t/p/w500{path}" if path else None
+
+
+def facts(info):
+    """Genres, rating and runtime from Seerr, as details for notice()."""
+    return [
+        ("🎭 Genres", ", ".join(g["name"] for g in info.get("genres") or [])),
+        ("⭐ Rating", f"{info['voteAverage']:.1f}/10" if info.get("voteAverage") else None),
+        ("🎞 Runtime", duration(info["runtime"] * 60) if info.get("runtime") else None),
+    ]
+
+
+def watch_link(jellyfin_id):
+    return f"http://{LAN_IP}:8096/web/#/details?id={jellyfin_id}"
+
+
+def jellyfin_titles():
+    return api(
+        "Jellyfin", "/Items", Recursive="true", IncludeItemTypes="Movie,Series", Fields="ProviderIds"
+    )["Items"]
+
+
+def find_in_jellyfin(kind, tmdb_id, name):
+    """The Jellyfin ID of a title, or None. name is "Title (year)"."""
+    for item in jellyfin_titles():
+        if item["Type"] != ("Movie" if kind == "movie" else "Series"):
+            continue
+        ids = {key.lower(): str(value) for key, value in (item.get("ProviderIds") or {}).items()}
+        if ids.get("tmdb") == str(tmdb_id) or titled(item["Name"], item.get("ProductionYear")) == name:
+            return item["Id"]
+    return None
+
+
+def jellyfin_episodes(series_id):
+    """{(season, episode): Jellyfin ID} for the episodes that have a file."""
+    found = api(
+        "Jellyfin", "/Items", ParentId=series_id, Recursive="true", IncludeItemTypes="Episode", IsMissing="false"
+    )["Items"]
+    return {(e.get("ParentIndexNumber"), e.get("IndexNumber")): e["Id"] for e in found}
+
+
+def title_links(kind, tmdb_id, info, jellyfin_id=None):
+    links = [("Seerr", f"http://{LAN_IP}:5055/{kind}/{tmdb_id}")]
+    if not jellyfin_id and info.get("mediaInfo"):
+        name = info.get("title") or info.get("name") or "?"
+        year = (info.get("releaseDate") or info.get("firstAirDate") or "")[:4]
+        try:
+            jellyfin_id = find_in_jellyfin(kind, tmdb_id, titled(name, year))
+        except ServiceError as error:
+            log(error)
+    if jellyfin_id:
+        links.insert(0, ("▶️ Watch", watch_link(jellyfin_id)))
+    links.append(("TMDB", f"https://www.themoviedb.org/{kind}/{tmdb_id}"))
+    trailer = next((v for v in info.get("relatedVideos") or [] if v.get("type") == "Trailer" and v.get("url")), None)
+    if trailer:
+        links.append(("Trailer", trailer["url"]))
+    return "🔗 " + " · ".join(f'<a href="{escape(url)}">{label}</a>' for label, url in links)
+
+
 def request_notice(request, handled_by=None):
-    """Message and buttons for one request, matching its current status.
+    """Message, buttons and poster for one request, matching its current status.
 
     handled_by: who just approved or declined it from Telegram.
     """
@@ -371,14 +439,13 @@ def request_notice(request, handled_by=None):
         request["createdAt"],
         [
             ("📌 Seasons", f"{', '.join(map(str, seasons))} ({episodes} episodes)" if seasons else None),
-            ("🎭 Genres", ", ".join(g["name"] for g in info.get("genres") or [])),
-            ("⭐ Rating", f"{info['voteAverage']:.1f}/10" if info.get("voteAverage") else None),
-            ("🎞 Runtime", duration(info["runtime"] * 60) if info.get("runtime") else None),
+            *facts(info),
             ("📊 Status", "Waiting for approval" if status == 1 else REQUEST_STATUS.get(status, "?").capitalize()),
             ("🛡 Handled by", f"{handled_by}, {full_time()}" if handled_by else None),
         ],
     )
-    return text, [decision_buttons(request["id"])] if status == 1 else []
+    text += "\n" + title_links(request["type"], request["media"]["tmdbId"], info)
+    return text, [decision_buttons(request["id"])] if status == 1 else [], poster(info)
 
 
 def decision_buttons(request_id, suffix=""):
@@ -407,7 +474,7 @@ def open_seasons(info):
 
 
 def title_card(kind, tmdb_id):
-    """Details of one search result, with buttons for whatever can be requested."""
+    """Message, buttons and poster for one search result."""
     info = api("Seerr", f"/api/v1/{kind}/{tmdb_id}")
     name = info.get("title") or info.get("name") or "?"
     year = (info.get("releaseDate") or info.get("firstAirDate") or "")[:4]
@@ -417,21 +484,26 @@ def title_card(kind, tmdb_id):
         overview = overview[:300] + "…"
     icon = "🎬" if kind == "movie" else "📺"
     text = f"{icon} {bold(titled(name, year))}\n{MEDIA_STATUS.get(status, '➕ not in library')}"
+    details = [f"{label}: {escape(value)}" for label, value in facts(info) if value]
+    if details:
+        text += "\n\n" + "\n".join(details)
     if overview:
         text += f"\n\n{escape(overview)}"
+    text += "\n\n" + title_links(kind, tmdb_id, info)
+    image = poster(info)
     if status == 6:
-        return text, []
+        return text, [], image
     if kind == "movie":
         can_request = status in (None, 1, 7)
-        return text, [[("➕ Request this movie", f"request:movie:{tmdb_id}")]] if can_request else []
+        return text, [[("➕ Request this movie", f"request:movie:{tmdb_id}")]] if can_request else [], image
     seasons = open_seasons(info)
     if not seasons:
-        return text, []
+        return text, [], image
     # Telegram allows 100 buttons per message, so very long shows list the latest seasons.
     buttons = chunks([(f"Season {n}", f"request:tv:{tmdb_id}:{n}") for n in seasons[-90:]], 3)
     if len(seasons) > 1:
         buttons.append([(f"➕ All {len(seasons)} seasons", f"request:tv:{tmdb_id}:all")])
-    return text + "\n\nChoose a season to request:", buttons
+    return text + "\n\nChoose a season to request:", buttons, image
 
 
 def service_links(up):
@@ -486,7 +558,7 @@ def cmd_status(_):
             lines.append(part())
         except ServiceError as error:
             log(error)
-    return "\n".join(lines) + checked()
+    return "\n".join(lines) + "\n\n" + service_links(up) + checked()
 
 
 def checked():
@@ -522,7 +594,8 @@ def cmd_downloading(_):
             f"of {size(torrent['size'])}{quality}\n🚀 {detail}\n"
             f"👤 {escape(requested_by(info))} · 🕒 {short_time(torrent['added_on'])}\n"
         )
-    return f"⬇️ {bold(f'Downloading ({len(active)})')}\n\n" + rows(items)
+    text = f"⬇️ {bold(f'Downloading ({len(active)})')}\n\n" + rows(items) + checked()
+    return text, [[("🔄 Refresh", "refresh")]]
 
 
 MEDIA_STATUS = {
@@ -556,20 +629,49 @@ def cmd_search(query):
 REQUEST_STATUS = {1: "pending", 2: "approved", 3: "declined", 4: "failed", 5: "completed"}
 
 
+def request_progress(request, active):
+    """Where a request stands. active: (describe() result, torrent) for unfinished downloads."""
+    if request["status"] != 2:
+        return REQUEST_STATUS.get(request["status"], "?").capitalize()
+    seasons = {s["seasonNumber"] for s in request.get("seasons") or []}
+    parts = []
+    for info, torrent in active:
+        if info["type"] != request["type"] or info["tmdb"] != request["media"]["tmdbId"]:
+            continue
+        if request["type"] == "movie":
+            parts.append(f"{torrent['progress']:.0%}")
+        elif seasons & set(info["seasons"]):
+            label = ", ".join(f"S{n:02}" for n in info["seasons"])
+            parts.append(f"{label} {torrent['progress']:.0%}")
+    if parts:
+        return "Downloading: " + ", ".join(sorted(parts))
+    return {4: "Partly available", 5: "Available"}.get(request["media"]["status"], "Approved, not downloading")
+
+
 def cmd_requests(_):
     latest = requests(8)
     if not latest:
         return "No requests yet."
     items, buttons = [], []
+    known, active = downloads_info(), []
+    try:
+        active = [
+            (known[t["hash"].lower()], t)
+            for t in torrents()
+            if t["progress"] < 1 and t["hash"].lower() in known
+        ]
+    except ServiceError as error:
+        log(error)
     for number, request in enumerate(latest, 1):
         if request["status"] == 1:
             buttons.append(decision_buttons(request["id"], f" {number}"))
-        status = REQUEST_STATUS.get(request["status"], "?")
         items.append(
             f"{number}. {request_line(request)}\n👤 {escape(requester(request))} · "
-            f"🕒 {short_time(request['createdAt'])}\n📊 {status.capitalize()}"
+            f"🕒 {short_time(request['createdAt'])}\n📊 {request_progress(request, active)}"
         )
-    return "📝 " + bold("Recent requests") + "\n\n" + "\n\n".join(items), buttons
+    details = [(str(n), f"pick:{r['type']}:{r['media']['tmdbId']}") for n, r in enumerate(latest, 1)]
+    text = "📝 " + bold("Recent requests") + "\n\n" + "\n\n".join(items) + "\n\nTap a number for details."
+    return text, chunks(details, 4) + buttons
 
 
 def cmd_recent(_):
@@ -582,14 +684,90 @@ def cmd_recent(_):
     latest = sorted(groups.values(), key=lambda g: g[0]["date"], reverse=True)
     if not latest:
         return "Nothing has been added yet."
-    items = []
-    for group in latest[:MAX_ROWS]:
+    items, buttons = [], []
+    for number, group in enumerate(latest[:MAX_ROWS], 1):
         info = describe(group)
+        if info["tmdb"]:
+            buttons.append((str(number), f"pick:{info['type']}:{info['tmdb']}"))
         items.append(
-            f"{bold(full_title(info))}\n👤 {escape(requested_by(info))} · "
+            f"{number}. {bold(full_title(info))}\n👤 {escape(requested_by(info))} · "
             f"🕒 {short_time(group[0]['date'])} · {escape(info['quality'] or '?')}"
         )
-    return "🍿 " + bold("Recently added") + "\n\n" + "\n\n".join(items)
+    text = "🍿 " + bold("Recently added") + "\n\n" + "\n\n".join(items)
+    return text + "\n\nTap a number for details and the link to watch.", chunks(buttons, 5)
+
+
+LIBRARY_PAGE = 15
+
+
+def cmd_library(query, page=0):
+    # The query travels in the page buttons, which Telegram limits to 64 bytes.
+    query = query.encode()[:40].decode(errors="ignore")
+    params = {"Recursive": "true", "IncludeItemTypes": "Movie,Series", "SortBy": "SortName"}
+    if query:
+        params["SearchTerm"] = query
+    found = api("Jellyfin", "/Items", StartIndex=page * LIBRARY_PAGE, Limit=LIBRARY_PAGE, **params)
+    total = found["TotalRecordCount"]
+    items = []
+    for item in found["Items"]:
+        link = watch_link(item["Id"])
+        line = f'<a href="{escape(link)}">{escape(titled(item["Name"], item.get("ProductionYear")))}</a>'
+        if item["Type"] == "Series":
+            episodes = api(
+                "Jellyfin",
+                "/Items",
+                ParentId=item["Id"],
+                Recursive="true",
+                IncludeItemTypes="Episode",
+                IsMissing="false",
+                Limit=0,
+            )["TotalRecordCount"]
+            line = f"📺 {line} – {episodes} episode{'' if episodes == 1 else 's'}"
+        else:
+            line = f"🎬 {line}"
+        items.append(line)
+    parts = [f"📚 {bold(f'Library ({total})')}"]
+    if items:
+        parts.append("\n".join(items))
+    elif query:
+        parts.append(f"Nothing in Jellyfin matches “{escape(query)}”.")
+    else:
+        parts.append("Jellyfin has no movies or shows yet.")
+    waiting = not_in_jellyfin(query) if page == 0 else []
+    if waiting:
+        parts.append(
+            f"⏳ {bold('Downloaded, but not in Jellyfin yet')}\n{rows(waiting)}"
+        )
+    buttons = []
+    if page:
+        buttons.append(("‹ Previous", f"library:{page - 1}:{query}"))
+    if (page + 1) * LIBRARY_PAGE < total:
+        buttons.append(("Next ›", f"library:{page + 1}:{query}"))
+    keyboard = [buttons] if buttons else []
+    if waiting:
+        keyboard.append([("🔄 Scan Jellyfin now", "scan")])
+    return "\n\n".join(parts), keyboard
+
+
+def not_in_jellyfin(query):
+    """Titles with files in Radarr or Sonarr that Jellyfin has not picked up."""
+    known = set()
+    for item in jellyfin_titles():
+        known.add(item["Name"].lower())
+        known |= {(k.lower(), str(v)) for k, v in (item.get("ProviderIds") or {}).items()}
+    waiting = []
+    for app, path, icon in (("Radarr", "movie", "🎬"), ("Sonarr", "series", "📺")):
+        try:
+            titles = api(app, f"/api/v3/{path}")
+        except ServiceError as error:
+            log(error)
+            continue
+        for title in titles:
+            files = title.get("hasFile") or (title.get("statistics") or {}).get("episodeFileCount")
+            ids = {("tmdb", str(title.get("tmdbId"))), ("tvdb", str(title.get("tvdbId"))), title["title"].lower()}
+            if files and not ids & known and query.lower() in title["title"].lower():
+                waiting.append(f"{icon} {escape(titled(title['title'], title.get('year')))}")
+    return waiting
 
 
 def cmd_upcoming(_):
@@ -663,11 +841,14 @@ def cmd_subtitles(_):
         for profile in api("Bazarr", "/api/system/languages/profiles")
         if any(item["language"] == "vi" for item in profile["items"])
     }
-    items, total = [], 0
+    items, buttons, total = [], [], 0
 
     def add(icon, media, lines):
         if media.get("profileId") not in profiles:
             lines.append("⚠️ Bazarr is not searching: no language profile with Vietnamese")
+        elif len(items) < MAX_ROWS:
+            target = f"movies:{media['radarrId']}" if icon == "🎬" else f"series:{media['sonarrSeriesId']}"
+            buttons.append([(f"🔍 Search now: {media['title'][:40]}", f"subtitles:{target}")])
         items.append("\n".join([bold(f"{icon} {titled(media['title'], media.get('year'))}"), *lines]) + "\n")
 
     for movie in api("Bazarr", "/api/movies", start=0, length=-1)["data"]:
@@ -692,7 +873,7 @@ def cmd_subtitles(_):
             add("📺", series, lines)
     if not items:
         return "✅ Everything in the library has Vietnamese subtitles." + checked()
-    return f"💬 {bold(f'Missing Vietnamese subtitles ({total})')}\n\n" + rows(items) + checked()
+    return f"💬 {bold(f'Missing Vietnamese subtitles ({total})')}\n\n" + rows(items) + checked(), buttons
 
 
 def cmd_disk(_):
@@ -719,6 +900,7 @@ COMMANDS = {
     "downloading": (cmd_downloading, "Active downloads, progress and time left"),
     "search": (cmd_search, "Find and request a title: /search dune"),
     "requests": (cmd_requests, "Recent requests and their status"),
+    "library": (cmd_library, "Everything on the server, or find one: /library dune"),
     "recent": (cmd_recent, "Recently added, ready to watch"),
     "upcoming": (cmd_upcoming, "Releases in the next 14 days"),
     "watching": (cmd_watching, "Who is watching what on Jellyfin"),
@@ -783,13 +965,13 @@ def press(data, message, user):
     action, *args = data.split(":")
     chat_id = message["chat"]["id"]
 
-    def edit(text, buttons):
+    def edit(text, buttons, image=None):
         try:
             telegram(
                 "editMessageText",
                 chat_id=chat_id,
                 message_id=message["message_id"],
-                **message_body(text, buttons),
+                **message_body(text, buttons, image),
             )
         except urllib.error.HTTPError as error:
             # Telegram answers 400 when the message already looks like this.
@@ -800,9 +982,27 @@ def press(data, message, user):
     if action == "pick":
         send(chat_id, *title_card(*args))
         return None
+    if action == "refresh":
+        reply = cmd_downloading("")
+        edit(*((reply, []) if isinstance(reply, str) else reply))
+        return None
+    if action == "library":
+        edit(*cmd_library(":".join(args[1:]), int(args[0])))
+        return None
     if str(user["id"]) not in ADMIN_IDS:
         return f"You do not have permission to do this. Your user ID: {user['id']}"
     who = user.get("first_name") or str(user["id"])
+
+    if action == "scan":
+        api("Jellyfin", "/Library/Refresh", body={})
+        log("Jellyfin scan by user", user["id"])
+        return "Jellyfin is scanning. Send /library again in a minute."
+    if action == "subtitles":
+        kind, media_id = args
+        id_name = "radarrid" if kind == "movies" else "seriesid"
+        api("Bazarr", f"/api/{kind}", method="PATCH", action="search-missing", **{id_name: media_id})
+        log("subtitle search", kind, media_id, "by user", user["id"])
+        return "Bazarr is searching. Send /subtitles again in a few minutes."
 
     if action in ("approve", "decline"):
         path = f"/api/v1/request/{args[0]}"
@@ -835,8 +1035,8 @@ def press(data, message, user):
             return "Already requested."
         api("Seerr", "/api/v1/request", body=body)
         log("request", kind, tmdb_id, body.get("seasons", ""), "by user", user["id"])
-        text, buttons = title_card(kind, tmdb_id)
-        edit(f"{text}\n\n✅ Requested: {label}\n👤 {escape(who)}\n🕒 {full_time()}", buttons)
+        text, buttons, image = title_card(kind, tmdb_id)
+        edit(f"{text}\n\n✅ Requested: {label}\n👤 {escape(who)}\n🕒 {full_time()}", buttons, image)
     return None
 
 
@@ -897,8 +1097,8 @@ class Monitor:
             json.dump(self.state, file)
         os.replace(STATE_FILE + ".tmp", STATE_FILE)
 
-    def notify(self, text, buttons=()):
-        self.state["outbox"] += [[chat, text, buttons] for chat in sorted(CHAT_IDS)]
+    def notify(self, text, buttons=(), image=None):
+        self.state["outbox"] += [[chat, text, buttons, image] for chat in sorted(CHAT_IDS)]
 
     def flush(self):
         """Send queued messages. They stay queued while Telegram is unreachable."""
@@ -1089,6 +1289,7 @@ class Monitor:
                 key = f"{event}:{record.get('downloadId') or app + str(record['id'])}"
                 group = groups.setdefault(key, {"event": event, "records": []})
                 group["updated"] = now
+                group.pop("scanned", None)
                 # Keep only what the message needs, so the state file stays small.
                 group["records"].append(
                     {
@@ -1102,17 +1303,74 @@ class Monitor:
                     }
                 )
         for key in [k for k, g in groups.items() if now - g["updated"] >= GROUP_QUIET]:
-            group = groups.pop(key)
+            group = groups[key]
             records = group["records"]
             info, last = describe(records), records[-1]
-            details = [("🎞 Quality", info["quality"]), ("📄 Release", last["sourceTitle"])]
-            if group["event"] == "downloadFailed":
-                header = "❌ DOWNLOAD FAILED"
-                details.insert(0, ("⚠️ Reason", last["reason"]))
-            else:
-                header = "🍿 READY TO WATCH"
-                details.append(("▶️ Watch", f"http://{LAN_IP}:8096"))
-            self.notify(notice(header, full_title(info), requested_by(info), last["date"], details))
+            if group["event"] == "downloadFolderImported":
+                try:
+                    if self.announce_import(group, info, last):
+                        del groups[key]
+                except ServiceError as error:
+                    log(error)
+                    if now - group["updated"] > SCAN_WAIT:
+                        self.send_import(info, last, None)
+                        del groups[key]
+                continue
+            del groups[key]
+            details = [
+                ("⚠️ Reason", last["reason"]),
+                ("🎞 Quality", info["quality"]),
+                ("📄 Release", last["sourceTitle"]),
+            ]
+            self.notify(
+                notice("❌ DOWNLOAD FAILED", full_title(info), requested_by(info), last["date"], details)
+            )
+
+    def announce_import(self, group, info, last):
+        """Have Jellyfin scan, and announce the import once it can be played there.
+
+        Returns False while still waiting. Jellyfin does not notice new files in Windows
+        folders by itself.
+        """
+        now = time.time()
+        if "scanned" not in group:
+            api("Jellyfin", "/Library/Refresh", body={})
+            group["scanned"] = now
+            return False
+        jellyfin_id = find_in_jellyfin(info["type"], info["tmdb"], info["name"])
+        if jellyfin_id and info["type"] == "tv":
+            listed = jellyfin_episodes(jellyfin_id)
+            wanted = {
+                (r["episode"]["seasonNumber"], r["episode"]["episodeNumber"])
+                for r in group["records"]
+                if r["episode"]
+            }
+            if not wanted <= set(listed):
+                jellyfin_id = None
+            elif len(wanted) == 1:
+                jellyfin_id = listed[wanted.pop()]
+        if not jellyfin_id and now - group["scanned"] < SCAN_WAIT:
+            return False
+        self.send_import(info, last, jellyfin_id)
+        return True
+
+    def send_import(self, info, last, jellyfin_id):
+        details = [("🎞 Quality", info["quality"]), ("📄 Release", last["sourceTitle"])]
+        header, image, links = "🍿 READY TO WATCH", None, ""
+        if not jellyfin_id:
+            header = "📥 ADDED TO THE LIBRARY"
+            details.append(("⚠️ Status", "Jellyfin does not list it yet. See /library."))
+        if info["tmdb"]:
+            try:
+                seerr = api("Seerr", f"/api/v1/{info['type']}/{info['tmdb']}")
+                image = poster(seerr)
+                links = "\n" + title_links(info["type"], info["tmdb"], seerr, jellyfin_id)
+            except ServiceError as error:
+                log(error)
+        if jellyfin_id and not links:
+            links = f'\n🔗 <a href="{escape(watch_link(jellyfin_id))}">▶️ Watch</a>'
+        text = notice(header, full_title(info), requested_by(info), last["date"], details)
+        self.notify(text + links, [], image)
 
     def check_imports(self):
         stuck = {}

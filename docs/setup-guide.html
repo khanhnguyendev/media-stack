@@ -47,7 +47,7 @@ figcaption{font-size:14px;color:var(--mut);margin-top:8px}
 <body>
 <div class="wrap">
 <nav aria-label="Contents"><b>Contents</b>
-<a href="#overview">Overview</a><a href="#prepare">1. Prepare</a><a href="#start">2. Start the stack</a><a href="#jellyfin">3. Jellyfin</a><a href="#qbittorrent">4. qBittorrent</a><a href="#arr">5. Radarr and Sonarr</a><a href="#prowlarr">6. Prowlarr</a><a href="#seerr">7. Seerr</a><a href="#bazarr">8. Bazarr</a><a href="#dashboard">9. Dashboard</a><a href="#telegram">10. Telegram bot</a><a href="#test">11. Test everything</a><a href="#troubleshooting">Troubleshooting</a><a href="#commands">Everyday commands</a></nav>
+<a href="#overview">Overview</a><a href="#prepare">1. Prepare</a><a href="#start">2. Start the stack</a><a href="#jellyfin">3. Jellyfin</a><a href="#qbittorrent">4. qBittorrent</a><a href="#arr">5. Radarr and Sonarr</a><a href="#prowlarr">6. Prowlarr</a><a href="#seerr">7. Seerr</a><a href="#bazarr">8. Bazarr</a><a href="#dashboard">9. Dashboard</a><a href="#telegram">10. Telegram bot</a><a href="#test">11. Test everything</a><a href="#remote">12. Watch away from home</a><a href="#troubleshooting">Troubleshooting</a><a href="#commands">Everyday commands</a></nav>
 <main>
 <h1>media-stack setup guide</h1>
 <p class="lead">Run Jellyfin on Windows with Docker and watch your media anywhere on your home network, with optional tools to request, download and organize it. Work through the steps in order.</p>
@@ -267,15 +267,24 @@ E:\media\tvshows\Show Name\Season 01\Show Name S01E01.mkv</code></pre></div>
 <div class="tbl"><table>
 <tr><th>Command</th><th>What it shows</th></tr>
 <tr><td><code>/status</code></td><td>Services, downloads, pending requests and disk space</td></tr>
-<tr><td><code>/downloading</code></td><td>Progress, speed, time left and who asked for it</td></tr>
+<tr><td><code>/downloading</code></td><td>Progress, speed, time left and who asked for it, with a button to refresh</td></tr>
 <tr><td><code>/search dune</code></td><td>Matching titles, with buttons to request them</td></tr>
-<tr><td><code>/requests</code></td><td>Recent requests, with buttons to approve or decline</td></tr>
+<tr><td><code>/requests</code></td><td>Recent requests and their download progress, with buttons to approve or decline</td></tr>
+<tr><td><code>/library</code>, <code>/library dune</code></td><td>Everything on the server, or one title, with links to Jellyfin</td></tr>
 <tr><td><code>/recent</code>, <code>/upcoming</code></td><td>What was just added, and what comes out in the next 14 days</td></tr>
 <tr><td><code>/watching</code></td><td>Who is watching what</td></tr>
-<tr><td><code>/subtitles</code></td><td>Titles missing Vietnamese subtitles</td></tr>
+<tr><td><code>/subtitles</code></td><td>Titles missing Vietnamese subtitles, with a button to search for them now</td></tr>
 <tr><td><code>/disk</code>, <code>/health</code></td><td>Free space, and each service with its warnings</td></tr>
 </table></div>
-<div class="note"><b>Who can use it:</b> only the chats in <code>TELEGRAM_CHAT_ID</code>, separated by commas. Anyone whose private chat is listed can also request, approve and decline. For a group, everyone can use the commands, but only the user IDs in <code>TELEGRAM_ADMIN_IDS</code> can press those buttons.</div>
+<h3>Request a title from Telegram</h3>
+<ol>
+<li>Send <code>/search</code> and the title, for example <code>/search night of the living dead</code>.</li>
+<li>Tap the number of the right result. Check the year, because remakes share a name.</li>
+<li>Tap <b>Request this movie</b>. For a show, tap one season or all of them. The request is approved straight away.</li>
+<li>Wait for the messages: <i>Download started</i>, <i>Download finished</i>, then <i>Ready to watch</i>. Send <code>/downloading</code> to see the progress.</li>
+</ol>
+<p>If no download starts after a few minutes, open the title in Radarr or Sonarr and use <b>Interactive Search</b> to see what was found and why it was rejected.</p>
+<div class="note"><b>Who can use it:</b> only the chats in <code>TELEGRAM_CHAT_ID</code>, separated by commas. Anyone whose private chat is listed can also request, approve, decline, search for subtitles and scan Jellyfin. For a group, everyone can use the commands, but only the user IDs in <code>TELEGRAM_ADMIN_IDS</code> can press those buttons.</div>
 <div class="note warn"><b>Keep the token private.</b> Anyone who has it can control your bot. If it leaks, send <code>/revoke</code> to BotFather and put the new token in <code>.env</code>.</div>
 <p>The bot runs on this PC, so it can't warn you while the PC is off. It tells you how long the server was offline after the next start.</p>
 
@@ -289,6 +298,31 @@ E:\media\tvshows\Show Name\Season 01\Show Name S01E01.mkv</code></pre></div>
 </ol>
 <p>If Radarr doesn't download anything, open the film and use <b>Interactive Search</b> to see why each result was rejected. Files on the Internet Archive often aren't named in a way Radarr recognizes.</p>
 
+<h2 id="remote">12. Watch away from home</h2>
+<p>Optional. <a href="https://tailscale.com/download">Tailscale</a> lets you, and people you invite, reach the server from anywhere without opening ports on your router.</p>
+<ol>
+<li>Install Tailscale on the server PC, sign in and make sure it is connected. To keep it connected when nobody is signed in to Windows, turn on <i>Run unattended</i> in its tray menu's preferences.</li>
+<li>Find the PC's Tailscale address, which starts with <code>100.</code>:</li>
+</ol>
+<div class="cmd"><pre><code>tailscale ip -4</code></pre></div>
+<ol start="3">
+<li>On your own phone or laptop, install Tailscale, sign in with the same account and open <code>http://&lt;TAILSCALE_IP&gt;:8096</code>.</li>
+</ol>
+<h3>Let someone else watch</h3>
+<ol>
+<li>In Jellyfin, go to <i>Dashboard &gt; Users</i> and create a separate account for them, without administrator rights.</li>
+<li>In the <a href="https://login.tailscale.com/admin/machines">Tailscale admin console</a>, open the menu next to the server PC, choose <b>Share</b> and send them the invite link. This shares only that PC, not your other devices.</li>
+<li>They install Tailscale, sign in with their own account and accept the invite.</li>
+<li>They open <code>http://&lt;TAILSCALE_IP&gt;:8096</code> in a browser or the Jellyfin app, using the address shown for your PC in their Tailscale app. Seerr is at port <code>5055</code>.</li>
+</ol>
+<p>The device they watch on must be able to run Tailscale. Many smart TVs can't. To remove someone's access, stop sharing the PC in the admin console and disable their Jellyfin account.</p>
+<div class="note warn"><b>Limit what guests can reach.</b> With Tailscale's default rules, they can try any port open on the PC, not just Jellyfin. If you haven't customized the rules, replace the <code>grants</code> section under <i>Access controls</i> with this. Your own devices keep full access:</div>
+<div class="cmd"><pre><code>"grants": [
+  {"src": ["autogroup:member"], "dst": ["*"], "ip": ["*"]},
+  {"src": ["autogroup:shared"], "dst": ["*"], "ip": ["tcp:8096", "tcp:5055"]}
+],</code></pre></div>
+<p>Streaming away from home depends on your internet upload speed. If playback stutters, ask the viewer to choose a lower quality in Jellyfin's player.</p>
+
 <h2 id="troubleshooting">Troubleshooting</h2>
 <h3>A phone or TV can't reach Jellyfin</h3>
 <ul>
@@ -297,6 +331,8 @@ E:\media\tvshows\Show Name\Season 01\Show Name S01E01.mkv</code></pre></div>
 <li>If VMware is installed, its <b>VMnet8</b> adapter may use the same address range as your router. If you don't need it, turn it off in PowerShell as administrator. VMs using NAT can still get online, but your PC can't connect to them directly through this adapter.</li>
 </ul>
 <div class="cmd"><pre><code>Disable-NetAdapter "VMware Network Adapter VMnet8"</code></pre></div>
+<h3>Someone can't connect through Tailscale</h3>
+<p>Run <code>tailscale status</code> on the server PC. If it says <i>Tailscale is stopped</i>, run <code>tailscale up</code>. Then check that the PC is awake, that the viewer's Tailscale is connected, and that they use the <code>100.</code> address instead of <code>&lt;LAN_IP&gt;</code>.</p>
 <h3>One app can't connect to another</h3>
 <p>Check that you used the service name instead of <code>localhost</code>, that the port is right, and that Allowed Hosts includes the service name.</p>
 <h3>A request is approved but never downloads</h3>
@@ -304,7 +340,18 @@ E:\media\tvshows\Show Name\Season 01\Show Name S01E01.mkv</code></pre></div>
 <h3>The Telegram bot doesn't answer</h3>
 <p>Run <code>docker logs telegram-bot --tail 20</code>. <i>401 Unauthorized</i> means the token is wrong, and <i>ignored message from chat</i> shows an ID that isn't in <code>TELEGRAM_CHAT_ID</code>. If new commands are missing from the menu, restart your Telegram app.</p>
 <h3>New files don't appear in Jellyfin</h3>
-<p>Run <i>Scan All Libraries</i>. With Docker, automatic detection of new files in Windows folders is unreliable.</p>
+<p>Run <i>Scan All Libraries</i>. With Docker, automatic detection of new files in Windows folders is unreliable, and the scheduled scan only runs every 12 hours.</p>
+<p>If you use the Telegram bot, it has Jellyfin scan after every import, and <code>/library</code> offers a <b>Scan Jellyfin now</b> button for anything still missing.</p>
+<p>Without the bot, you can have new downloads appear by themselves: go to <i>Settings &gt; Connect</i> in both Radarr and Sonarr and add <b>Emby / Jellyfin</b>:</p>
+<div class="tbl"><table>
+<tr><th>Field</th><th>Value</th></tr>
+<tr><td>Triggers</td><td>File import, upgrade, rename and delete</td></tr>
+<tr><td>Host, Port</td><td><code>jellyfin</code>, <code>8096</code></td></tr>
+<tr><td>API Key</td><td>Your <code>JELLYFIN_KEY</code> value</td></tr>
+<tr><td>Update Library</td><td>On</td></tr>
+<tr><td>Map Paths From, To</td><td><code>/downloads</code>, <code>/data</code></td></tr>
+</table></div>
+<p>The path mapping is needed because Jellyfin sees the same folder as <code>/data</code>.</p>
 <h3>The drive fills up quickly</h3>
 <p>A torrent that is still seeding can take up space twice, once in <code>torrents</code> and once in your library. Remove torrents in qBittorrent when you've finished seeding them.</p>
 
@@ -320,7 +367,7 @@ E:\media\tvshows\Show Name\Season 01\Show Name S01E01.mkv</code></pre></div>
 <tr><td>Remove the containers but keep settings</td><td><code>docker compose down</code></td></tr>
 </table></div>
 <div class="note warn"><b>Don't add <code>-v</code> to <code>docker compose down</code>.</b> It deletes every app's accounts and settings. Your media in <code>E:\media</code> isn't affected.</div>
-<p>Don't forward any of these ports on your router. This stack is meant for your home network.</p>
+<p>Don't forward any of these ports on your router. To watch away from home, use <a href="#remote">Tailscale</a> instead.</p>
 </main>
 </div>
 <script>

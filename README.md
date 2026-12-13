@@ -110,7 +110,7 @@ The bot tells you when:
 - a service stops responding or recovers
 - the media drive is almost full
 
-Commands: `/status`, `/downloading`, `/search <name>`, `/requests`, `/recent`, `/upcoming`, `/watching`, `/subtitles` (titles missing Vietnamese subtitles), `/disk`, `/health`, `/help`.
+Commands: `/status`, `/downloading`, `/search <name>`, `/requests`, `/library`, `/recent`, `/upcoming`, `/watching`, `/subtitles` (titles missing Vietnamese subtitles), `/disk`, `/health`, `/help`.
 
 To set it up, fill in the API keys from [Dashboard](#dashboard) first, then:
 
@@ -121,7 +121,9 @@ To set it up, fill in the API keys from [Dashboard](#dashboard) first, then:
 
 To use a group, add the bot to it and send `/start` there. Separate several IDs with commas. Everyone in an allowed chat can use every command; other chats are ignored.
 
-Admins can also approve or decline requests from the notification or `/requests`, and request titles from `/search`. Anyone whose private chat is in `TELEGRAM_CHAT_ID` is an admin. To choose admins yourself, for example when you only use a group, list their user IDs in `TELEGRAM_ADMIN_IDS`. If someone without permission presses a button, the bot shows them their user ID. Requests made through the bot are approved automatically and appear in Seerr under the owner's name.
+Admins can also approve or decline requests from the notification or `/requests`, request titles from `/search`, start a subtitle search from `/subtitles`, and scan Jellyfin from `/library`. Anyone whose private chat is in `TELEGRAM_CHAT_ID` is an admin. To choose admins yourself, for example when you only use a group, list their user IDs in `TELEGRAM_ADMIN_IDS`. If someone without permission presses a button, the bot shows them their user ID. Requests made through the bot are approved automatically and appear in Seerr under the owner's name.
+
+After each import the bot has Jellyfin scan its libraries, and it sends *Ready to watch* once the title can be played.
 
 The bot runs on the same PC, so it cannot warn you while the PC is off. It reports the time offline after the next start. Restarting Docker Desktop also counts as a server start.
 

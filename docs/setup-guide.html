@@ -219,6 +219,13 @@ E:\media\tvshows\Show Name\Season 01\Show Name S01E01.mkv</code></pre></div>
 <p>The script does steps 1 to 4 for you. Do step 5 first, because it needs <code>BAZARR_KEY</code>, <code>RADARR_KEY</code> and <code>SONARR_KEY</code> in <code>.env</code>. To use OpenSubtitles.com, SubDL or SubSource, fill in their lines there too. Then run this from the <code>media-stack</code> folder:</p>
 <div class="cmd"><pre><code>powershell -ExecutionPolicy Bypass -File scripts\setup-bazarr.ps1 -Languages vi,en</code></pre></div>
 <p>List your languages with the most wanted first. The script creates a profile named <i>Auto subtitles</i> and makes it the default. Running it again resets that profile and makes it the default again, but keeps your other profiles. Add <code>-WhatIf</code> to preview without saving.</p>
+<h3>Show new subtitles in Jellyfin</h3>
+<p>Bazarr often finds subtitles after Jellyfin has already scanned a new title, so they may not appear until the next scan. To have Bazarr tell Jellyfin, go to <i>Settings &gt; Integrations &gt; Jellyfin</i> and turn it on:</p>
+<ol>
+<li>Enter the address <code>http://jellyfin:8096</code> and your <code>JELLYFIN_KEY</code> value. If you don't have that key yet, create it as in step 9.</li>
+<li>Test the connection, then choose your movie and TV libraries.</li>
+<li>Turn on the library update for both and save.</li>
+</ol>
 <h3>Choose the cutoff</h3>
 <p>The <b>Cutoff</b> in a language profile means "this one is enough". For a profile with Vietnamese and English:</p>
 <div class="tbl"><table>
@@ -268,9 +275,9 @@ E:\media\tvshows\Show Name\Season 01\Show Name S01E01.mkv</code></pre></div>
 <tr><th>Command</th><th>What it shows</th></tr>
 <tr><td><code>/status</code></td><td>Services, downloads, pending requests and disk space</td></tr>
 <tr><td><code>/downloading</code></td><td>Progress, speed, time left and who asked for it, with a button to refresh</td></tr>
-<tr><td><code>/search dune</code></td><td>Matching titles, with buttons to request them</td></tr>
+<tr><td><code>/search dune</code></td><td>Matching titles with rating, genres and summary, and buttons to request them</td></tr>
 <tr><td><code>/requests</code></td><td>Recent requests and their download progress, with buttons to approve or decline</td></tr>
-<tr><td><code>/library</code>, <code>/library dune</code></td><td>Everything on the server, or one title, with links to Jellyfin</td></tr>
+<tr><td><code>/library</code>, <code>/library dune</code></td><td>Everything on the server, or one title: who requested it, when it was added and its subtitles, with links to Jellyfin</td></tr>
 <tr><td><code>/recent</code>, <code>/upcoming</code></td><td>What was just added, and what comes out in the next 14 days</td></tr>
 <tr><td><code>/watching</code></td><td>Who is watching what</td></tr>
 <tr><td><code>/subtitles</code></td><td>Titles missing Vietnamese subtitles, with a button to search for them now</td></tr>

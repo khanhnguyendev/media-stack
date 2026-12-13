@@ -607,6 +607,20 @@ MEDIA_STATUS = {
 }
 
 
+GENRES = {}
+
+
+def genre_names(kind, ids):
+    """Search results only carry genre IDs. The names never change, so load them once."""
+    if kind not in GENRES:
+        try:
+            GENRES[kind] = {g["id"]: g["name"] for g in api("Seerr", f"/api/v1/genres/{kind}")}
+        except ServiceError as error:
+            log(error)
+            return []
+    return [GENRES[kind][i] for i in ids if i in GENRES[kind]]
+
+
 def cmd_search(query):
     if not query:
         return "Add a title, for example: <code>/search dune</code>"
@@ -622,8 +636,19 @@ def cmd_search(query):
         icon = "🎬" if item["mediaType"] == "movie" else "📺"
         link = f"http://{LAN_IP}:5055/{item['mediaType']}/{item['id']}"
         buttons.append((str(number), f"pick:{item['mediaType']}:{item['id']}"))
-        items.append(f'{number}. {icon} <a href="{escape(link)}">{escape(titled(name, year))}</a> – {status}')
-    return "\n".join(items) + "\n\nTap a number for details and to request.", chunks(buttons, 4)
+        facts_line = " · ".join(
+            ([f"⭐ {item['voteAverage']:.1f}"] if item.get("voteAverage") else [])
+            + genre_names(item["mediaType"], item.get("genreIds") or [])[:3]
+        )
+        lines = [f'{number}. {icon} <a href="{escape(link)}">{escape(titled(name, year))}</a>']
+        if facts_line:
+            lines.append(escape(facts_line))
+        overview = item.get("overview") or ""
+        if overview:
+            lines.append(f"<i>{escape(overview[:100].rstrip() + '…' if len(overview) > 100 else overview)}</i>")
+        items.append("\n".join([*lines, status]))
+    text = "\n\n".join(items) + "\n\nTap a number for details and to request."
+    return text, chunks(buttons, 4), poster(found[0])
 
 
 REQUEST_STATUS = {1: "pending", 2: "approved", 3: "declined", 4: "failed", 5: "completed"}
@@ -697,38 +722,98 @@ def cmd_recent(_):
     return text + "\n\nTap a number for details and the link to watch.", chunks(buttons, 5)
 
 
-LIBRARY_PAGE = 15
+LIBRARY_PAGE = 10
+LANGUAGES = {"vie": "Vietnamese", "eng": "English"}
+
+
+def library_history():
+    """Who requested each title and when its newest file was imported, by (type, TMDB ID).
+
+    The first is None when Seerr cannot be read.
+    """
+    people, added = {}, {}
+    try:
+        for request in requests(500):
+            if request["status"] != 3:
+                key = (request["type"], str(request["media"]["tmdbId"]))
+                people.setdefault(key, set()).add(requester(request))
+    except ServiceError as error:
+        log(error)
+        people = None
+    for app, kind, field in (("Radarr", "movie", "movie"), ("Sonarr", "tv", "series")):
+        try:
+            for record in arr_history(app):  # newest first
+                if record["eventType"] == "downloadFolderImported" and record.get(field):
+                    added.setdefault((kind, str(record[field].get("tmdbId"))), record["date"])
+        except ServiceError as error:
+            log(error)
+    return people, added
+
+
+def subtitle_summary(files):
+    """Languages Jellyfin offers: "Vietnamese 9/9, English 8/9", or just names for one file."""
+    counts = {}
+    for file in files:
+        streams = file.get("MediaStreams") or []
+        for code in {s.get("Language") or "unknown" for s in streams if s["Type"] == "Subtitle"}:
+            counts[code] = counts.get(code, 0) + 1
+    if not counts:
+        return "No subtitles"
+    order = sorted(counts, key=lambda code: (code != "vie", code != "eng", code))
+    names = {code: LANGUAGES.get(code, code.capitalize()) for code in order}
+    if len(files) == 1:
+        return ", ".join(names.values())
+    return ", ".join(f"{names[code]} {counts[code]}/{len(files)}" for code in order)
+
+
+def library_entry(item, people, added):
+    title = escape(titled(item["Name"], item.get("ProductionYear")))
+    lines = [f'<a href="{escape(watch_link(item["Id"]))}">{title}</a>']
+    files, kind = [item], "movie"
+    if item["Type"] == "Series":
+        kind = "tv"
+        files = api(
+            "Jellyfin",
+            "/Items",
+            ParentId=item["Id"],
+            Recursive="true",
+            IncludeItemTypes="Episode",
+            IsMissing="false",
+            Fields="MediaStreams,DateCreated",
+        )["Items"]
+        seasons = {}
+        for file in files:
+            number = file.get("ParentIndexNumber")
+            seasons[number] = seasons.get(number, 0) + 1
+        known = sorted(n for n in seasons if n is not None)
+        lines.append("🎞 " + (", ".join(f"S{n:02} ({seasons[n]} episode{'' if seasons[n] == 1 else 's'})" for n in known) or "No episodes"))
+    ids = {key.lower(): str(value) for key, value in (item.get("ProviderIds") or {}).items()}
+    key = (kind, ids.get("tmdb"))
+    # Files copied in by hand have no import, so use the date Jellyfin has for them.
+    when = added.get(key) or max((f["DateCreated"] for f in files if f.get("DateCreated")), default=None)
+    who = "Unknown"
+    if people is not None:
+        who = ", ".join(sorted(people.get(key, []))) or "Not from a request"
+    lines.append(f"👤 {escape(who)}" + (f" · 🕒 {short_time(when)}" if when else ""))
+    if files:
+        lines.append(f"💬 {escape(subtitle_summary(files))}")
+    return ("🎬 " if kind == "movie" else "📺 ") + "\n".join(lines)
 
 
 def cmd_library(query, page=0):
     # The query travels in the page buttons, which Telegram limits to 64 bytes.
     query = query.encode()[:40].decode(errors="ignore")
     params = {"Recursive": "true", "IncludeItemTypes": "Movie,Series", "SortBy": "SortName"}
+    params["Fields"] = "ProviderIds,DateCreated,MediaStreams"
     if query:
         params["SearchTerm"] = query
     found = api("Jellyfin", "/Items", StartIndex=page * LIBRARY_PAGE, Limit=LIBRARY_PAGE, **params)
     total = found["TotalRecordCount"]
-    items = []
-    for item in found["Items"]:
-        link = watch_link(item["Id"])
-        line = f'<a href="{escape(link)}">{escape(titled(item["Name"], item.get("ProductionYear")))}</a>'
-        if item["Type"] == "Series":
-            episodes = api(
-                "Jellyfin",
-                "/Items",
-                ParentId=item["Id"],
-                Recursive="true",
-                IncludeItemTypes="Episode",
-                IsMissing="false",
-                Limit=0,
-            )["TotalRecordCount"]
-            line = f"📺 {line} – {episodes} episode{'' if episodes == 1 else 's'}"
-        else:
-            line = f"🎬 {line}"
-        items.append(line)
+    people, added = library_history()
+    items = [library_entry(item, people, added) for item in found["Items"]]
     parts = [f"📚 {bold(f'Library ({total})')}"]
     if items:
-        parts.append("\n".join(items))
+        parts.append("\n\n".join(items))
     elif query:
         parts.append(f"Nothing in Jellyfin matches “{escape(query)}”.")
     else:

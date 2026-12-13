@@ -1,0 +1,9 @@
+.env
+docker-compose.override.yml
+
+# Homepage generates extra files and logs next to its config
+homepage/*
+!homepage/bookmarks.yaml
+!homepage/services.yaml
+!homepage/settings.yaml
+!homepage/widgets.yaml

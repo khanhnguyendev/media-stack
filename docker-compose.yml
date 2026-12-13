@@ -1,0 +1,141 @@
+name: media-stack
+
+services:
+  jellyfin:
+    image: linuxserver/jellyfin:version-12.4ubu2604
+    container_name: jellyfin
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=${TZ:-UTC}
+      - JELLYFIN_PublishedServerUrl=http://${LAN_IP:?Set LAN_IP in .env}:8096
+    volumes:
+      - jellyfin-config:/config
+      - ${MEDIA_PATH:?Set MEDIA_PATH in .env}:/data
+    ports:
+      - 8096:8096
+      - 7359:7359/udp
+    restart: unless-stopped
+
+  seerr:
+    profiles: ["downloads"]
+    image: ghcr.io/seerr-team/seerr:v3.5.2
+    container_name: seerr
+    environment:
+      - TZ=${TZ:-UTC}
+      - PORT=5055
+    volumes:
+      - seerr-config:/app/config
+    ports:
+      - 5055:5055
+    restart: unless-stopped
+
+  # The admin pages below are published on 127.0.0.1, so only this PC can open them.
+  radarr:
+    profiles: ["downloads"]
+    image: linuxserver/radarr:7.0.3
+    container_name: radarr
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=${TZ:-UTC}
+    volumes:
+      - radarr-config:/config
+      - ${MEDIA_PATH:?Set MEDIA_PATH in .env}:/downloads
+    ports:
+      - 127.0.0.1:7878:7878
+    restart: unless-stopped
+
+  sonarr:
+    profiles: ["downloads"]
+    image: linuxserver/sonarr:4.0.20
+    container_name: sonarr
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=${TZ:-UTC}
+    volumes:
+      - sonarr-config:/config
+      - ${MEDIA_PATH:?Set MEDIA_PATH in .env}:/downloads
+    ports:
+      - 127.0.0.1:8989:8989
+    restart: unless-stopped
+
+  prowlarr:
+    profiles: ["downloads"]
+    image: linuxserver/prowlarr:3.1.0
+    container_name: prowlarr
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=${TZ:-UTC}
+    volumes:
+      - prowlarr-config:/config
+    ports:
+      - 127.0.0.1:9696:9696
+    restart: unless-stopped
+
+  bazarr:
+    profiles: ["downloads"]
+    image: linuxserver/bazarr:1.6.2
+    container_name: bazarr
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=${TZ:-UTC}
+    volumes:
+      - bazarr-config:/config
+      - ${MEDIA_PATH:?Set MEDIA_PATH in .env}:/downloads
+    ports:
+      - 127.0.0.1:6767:6767
+    restart: unless-stopped
+
+  # Dashboard. It has no login, so it is limited to this PC like the admin pages.
+  homepage:
+    profiles: ["downloads"]
+    image: ghcr.io/gethomepage/homepage:v2.10.0
+    container_name: homepage
+    environment:
+      - HOMEPAGE_ALLOWED_HOSTS=localhost:3000,127.0.0.1:3000
+      - HOMEPAGE_VAR_LAN_IP=${LAN_IP:?Set LAN_IP in .env}
+      - HOMEPAGE_VAR_JELLYFIN_KEY=${JELLYFIN_KEY:-}
+      - HOMEPAGE_VAR_SEERR_KEY=${SEERR_KEY:-}
+      - HOMEPAGE_VAR_QBITTORRENT_KEY=${QBITTORRENT_KEY:-}
+      - HOMEPAGE_VAR_RADARR_KEY=${RADARR_KEY:-}
+      - HOMEPAGE_VAR_SONARR_KEY=${SONARR_KEY:-}
+      - HOMEPAGE_VAR_PROWLARR_KEY=${PROWLARR_KEY:-}
+      - HOMEPAGE_VAR_BAZARR_KEY=${BAZARR_KEY:-}
+    volumes:
+      - ./homepage:/app/config
+      - ${MEDIA_PATH:?Set MEDIA_PATH in .env}:/media:ro
+    ports:
+      - 127.0.0.1:3000:3000
+    restart: unless-stopped
+
+  # No VPN: your public IP is visible to other peers.
+  qbittorrent:
+    profiles: ["downloads"]
+    image: linuxserver/qbittorrent:5.3.1
+    container_name: qbittorrent
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=${TZ:-UTC}
+      - WEBUI_PORT=5080
+    volumes:
+      - qbittorrent-config:/config
+      - ${MEDIA_PATH:?Set MEDIA_PATH in .env}:/downloads
+    ports:
+      - 127.0.0.1:5080:5080
+      - 6881:6881
+      - 6881:6881/udp
+    restart: unless-stopped
+
+volumes:
+  jellyfin-config:
+  seerr-config:
+  radarr-config:
+  sonarr-config:
+  prowlarr-config:
+  bazarr-config:
+  qbittorrent-config:

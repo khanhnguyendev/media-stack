@@ -1,0 +1,10 @@
+title: Media
+theme: dark
+color: slate
+headerStyle: underlined
+hideVersion: true
+layout:
+  Main:
+    style: columns
+  Commonly used:
+    style: columns

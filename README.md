@@ -1,0 +1,61 @@
+# media-stack
+
+Jellyfin for your home network, running on Windows with Docker Desktop. Request and download tools are included but off by default.
+
+| Service | Purpose | Address | Available to |
+|---|---|---|---|
+| Jellyfin | Stream your media | `http://<LAN_IP>:8096` | Home network |
+| Seerr | Request movies and shows | `http://<LAN_IP>:5055` | Home network |
+| Radarr | Manage movies | `http://localhost:7878` | This PC |
+| Sonarr | Manage TV shows | `http://localhost:8989` | This PC |
+| Prowlarr | Manage indexers | `http://localhost:9696` | This PC |
+| Bazarr | Find subtitles | `http://localhost:6767` | This PC |
+| Homepage | Dashboard for everything above | `http://localhost:3000` | This PC |
+| qBittorrent | Download client | `http://localhost:5080` | This PC |
+
+> **There is no VPN in this stack.** When qBittorrent runs, your public IP is visible to other peers. Only download content you have the right to download.
+
+## Setup
+
+You need [Docker Desktop](https://www.docker.com/products/docker-desktop/).
+
+1. Create a media folder with `movies` and `tvshows` inside it.
+2. Copy the example settings, then edit `.env`:
+
+   ```powershell
+   Copy-Item .env.example .env
+   ```
+
+3. Start Jellyfin:
+
+   ```powershell
+   docker compose up -d
+   ```
+
+4. Open `http://localhost:8096` and create your admin account straight away. Add `/data/movies` and `/data/tvshows` as libraries.
+
+To run the other services, set `COMPOSE_PROFILES=downloads` in `.env` and run `docker compose up -d` again.
+
+## Connect the download tools
+
+1. **qBittorrent:** get the temporary password with `docker logs qbittorrent`, sign in as `admin` and change it.
+2. **Radarr and Sonarr:** set the root folder to `/downloads/movies` in Radarr and `/downloads/tvshows` in Sonarr. Add qBittorrent as the download client, with host `qbittorrent` and port `5080`.
+3. **Prowlarr:** add your indexers. Under *Settings > Apps*, add Radarr (`http://radarr:7878`) and Sonarr (`http://sonarr:8989`) with their API keys. Use `http://prowlarr:9696` as the Prowlarr server.
+4. **Seerr:** sign in with Jellyfin (`http://jellyfin:8096`), then add Radarr and Sonarr.
+
+5. **Bazarr:** add Sonarr (host `sonarr`, port `8989`) and Radarr (host `radarr`, port `7878`) with their API keys, then choose languages and subtitle providers.
+
+Containers reach each other by service name, not `localhost`.
+
+## Dashboard
+
+The tiles at `http://localhost:3000` need an API key from each app. Add them to `.env`, then run `docker compose up -d`.
+
+| Setting | Where to find the key |
+|---|---|
+| `JELLYFIN_KEY` | *Dashboard > API Keys* (create one) |
+| `SEERR_KEY` | *Settings > General* |
+| `QBITTORRENT_KEY` | *Options > WebUI > Authentication > API Key* |
+| `RADARR_KEY`, `SONARR_KEY`, `PROWLARR_KEY`, `BAZARR_KEY` | *Settings > General* |
+
+The layout is in `homepage/services.yaml`. CPU and memory figures are for Docker's Linux environment, not all of Windows.

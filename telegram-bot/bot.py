@@ -753,6 +753,10 @@ def cmd_requests(_):
             problem = search_problem(request, known.values())
         except ServiceError as error:
             log(error)
+        # The first search takes a moment, so a fresh request is not a failure yet.
+        asked = parse_time(request.get("updatedAt") or request["createdAt"]).timestamp()
+        if problem and problem["kind"] != "unreleased" and time.time() - asked < RETRY_WAIT:
+            problem = {"kind": "searching", "text": "Searching for a download", "commands": []}
         if problem and problem["commands"]:
             buttons.append([(f"🔄 Search again {number}", f"retry:{request['id']}")])
         items.append(

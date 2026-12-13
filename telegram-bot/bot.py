@@ -1,8 +1,9 @@
 """Telegram bot for the media stack: sends notifications and answers status commands.
 
 Admins can also create, approve and decline Seerr requests, start searches in Radarr,
-Sonarr and Bazarr, and scan the Jellyfin library. The bot itself only starts that scan, after an
-import. It changes nothing else. Standard library only.
+Sonarr and Bazarr, scan the Jellyfin library, pause or cancel downloads, limit the download
+speed, and delete titles with their files. By itself the bot only starts that scan, after an
+import. Standard library only.
 """
 
 import json
@@ -24,6 +25,8 @@ ADMIN_IDS = {
     i.strip() for i in os.environ.get("TELEGRAM_ADMIN_IDS", "").split(",") if i.strip()
 } or CHAT_IDS
 LAN_IP = os.environ.get("LAN_IP", "localhost")
+# Pinged while the bot runs, so that an outside service can tell when the server is off.
+HEALTHCHECK_URL = os.environ.get("HEALTHCHECK_URL", "").strip()
 LOW_DISK_GB = float(os.environ.get("LOW_DISK_GB") or 50)
 MEDIA_DIR = "/media"
 STATE_FILE = "/state/state.json"
@@ -37,6 +40,10 @@ SEARCH_CHECK = 120  # seconds between those checks
 SCAN_WAIT = 600  # how long Jellyfin gets to list a new import before it is announced anyway
 GROUP_QUIET = 60  # wait for the rest of a season before announcing it
 MAX_ROWS = 10
+MARKED_FAILED = "Manually marked as failed"  # Radarr's and Sonarr's reason for a replaced download
+WATCH_GAP = 3600  # a title counts as started again after this long without being played
+HEARTBEAT = 60  # seconds between pings to HEALTHCHECK_URL
+CONFIRM_WAIT = 300  # how long a button that deletes something stays valid
 
 # name: (base URL, health path)
 SERVICES = {
@@ -60,18 +67,21 @@ def log(*args):
 # --- HTTP ---------------------------------------------------------------------
 
 
-def fetch(url, headers=None, body=None, timeout=15, method=None):
-    data = json.dumps(body).encode() if body is not None else None
+def fetch(url, headers=None, body=None, timeout=15, method=None, form=None):
     headers = dict(headers or {})
-    if data:
+    data = None
+    if form is not None:
+        data = urlencode(form).encode()
+    elif body is not None:
+        data = json.dumps(body).encode()
         headers["Content-Type"] = "application/json"
     request = urllib.request.Request(url, data=data, headers=headers, method=method)
     with urllib.request.urlopen(request, timeout=timeout) as response:
         return response.read()
 
 
-def api(service, path, body=None, method=None, **params):
-    """GET, or POST when there is a body, unless a method is given."""
+def api(service, path, body=None, method=None, form=None, **params):
+    """GET, or POST when there is a body or form, unless a method is given."""
     key = os.environ.get(service.upper() + "_KEY", "")
     if service == "Jellyfin":
         headers = {"Authorization": f'MediaBrowser Token="{key}"'}
@@ -82,7 +92,9 @@ def api(service, path, body=None, method=None, **params):
     # Seerr rejects "+" for spaces, so encode them as %20.
     query = "?" + urlencode(params, quote_via=quote) if params else ""
     try:
-        raw = fetch(SERVICES[service][0] + path + query, headers, body, method=method)
+        # Deleting a long show takes a while.
+        timeout = 60 if method == "DELETE" else 15
+        raw = fetch(SERVICES[service][0] + path + query, headers, body, timeout, method, form)
         return json.loads(raw) if raw else None
     except Exception as error:
         raise ServiceError(f"{service}: {error}") from error
@@ -308,10 +320,13 @@ def torrent_info(torrent):
     return {"icon": "📦", "name": torrent["name"], "episodes": "", "tmdb": None}
 
 
+NO_REQUEST = "Not from a request"
+
+
 def requested_by(info):
     """Who asked for a download, by matching its title and seasons with Seerr's requests."""
     if not info.get("tmdb"):
-        return "Not from a request"
+        return NO_REQUEST
     try:
         matches = [
             request
@@ -326,11 +341,39 @@ def requested_by(info):
     if info["type"] == "tv":
         wanted = set(info["seasons"])
         matches = [m for m in matches if wanted & {s["seasonNumber"] for s in m["seasons"]}]
-    return ", ".join(sorted({requester(m) for m in matches})) or "Not from a request"
+    return ", ".join(sorted({requester(m) for m in matches})) or NO_REQUEST
 
 
 def torrents():
     return api("qBittorrent", "/api/v2/torrents/info")
+
+
+def delete_torrents(hashes):
+    form = {"hashes": "|".join(hashes), "deleteFiles": "true"}
+    api("qBittorrent", "/api/v2/torrents/delete", form=form)
+
+
+def managed(kind, tmdb_id):
+    """The Radarr movie or Sonarr series with this TMDB ID, or None."""
+    if kind == "movie":
+        return next(iter(api("Radarr", "/api/v3/movie", tmdbId=tmdb_id)), None)
+    return next((s for s in api("Sonarr", "/api/v3/series") if s.get("tmdbId") == int(tmdb_id)), None)
+
+
+def disk_size(title):
+    """Bytes used by a Radarr movie or Sonarr series."""
+    return title.get("sizeOnDisk") or (title.get("statistics") or {}).get("sizeOnDisk") or 0
+
+
+def title_torrents(kind, title):
+    """Hashes in qBittorrent of everything ever downloaded for a Radarr or Sonarr title."""
+    if kind == "movie":
+        app, field, history = "Radarr", "movieId", "/api/v3/history/movie"
+    else:
+        app, field, history = "Sonarr", "seriesId", "/api/v3/history/series"
+    used = {(r.get("downloadId") or "").lower() for r in api(app, history, **{field: title["id"]})}
+    used |= {key for key, group in arr_queue(app).items() if group[0].get(field) == title["id"]}
+    return [t["hash"] for t in torrents() if t["hash"].lower() in used]
 
 
 def is_ready(torrent):
@@ -388,10 +431,25 @@ def find_in_jellyfin(kind, tmdb_id, name):
     for item in jellyfin_titles():
         if item["Type"] != ("Movie" if kind == "movie" else "Series"):
             continue
-        ids = {key.lower(): str(value) for key, value in (item.get("ProviderIds") or {}).items()}
-        if ids.get("tmdb") == str(tmdb_id) or titled(item["Name"], item.get("ProductionYear")) == name:
+        if provider_ids(item).get("tmdb") == str(tmdb_id) or titled(item["Name"], item.get("ProductionYear")) == name:
             return item["Id"]
     return None
+
+
+def forget_in_jellyfin(kind, tmdb_id, name):
+    """Remove a title whose files are gone.
+
+    A scan skips library folders that are empty, so the last title would stay listed.
+    Jellyfin also deletes the files of what it removes, so anything still on disk, such as
+    another copy of the title, is left to the scan.
+    """
+    jellyfin_id = find_in_jellyfin(kind, tmdb_id, name)
+    if jellyfin_id:
+        item = api("Jellyfin", "/Items", Ids=jellyfin_id, Fields="Path")["Items"][0]
+        path = item.get("Path") or ""
+        if path.startswith("/data/") and not os.path.exists(MEDIA_DIR + path.removeprefix("/data")):
+            api("Jellyfin", f"/Items/{jellyfin_id}", method="DELETE")
+    api("Jellyfin", "/Library/Refresh", body={})
 
 
 def jellyfin_episodes(series_id):
@@ -477,7 +535,7 @@ def open_seasons(info):
 
 
 def title_card(kind, tmdb_id):
-    """Message, buttons and poster for one search result."""
+    """Message, buttons and poster for one title."""
     info = api("Seerr", f"/api/v1/{kind}/{tmdb_id}")
     name = info.get("title") or info.get("name") or "?"
     year = (info.get("releaseDate") or info.get("firstAirDate") or "")[:4]
@@ -488,6 +546,15 @@ def title_card(kind, tmdb_id):
     icon = "🎬" if kind == "movie" else "📺"
     text = f"{icon} {bold(titled(name, year))}\n{MEDIA_STATUS.get(status, '➕ not in library')}"
     details = [f"{label}: {escape(value)}" for label, value in facts(info) if value]
+    delete = []
+    if info.get("mediaInfo"):
+        try:
+            title = managed(kind, tmdb_id)
+            if title:
+                details.append(f"💾 On disk: {size(disk_size(title))}")
+                delete = [[("🗑 Delete", f"delete:{kind}:{tmdb_id}")]]
+        except ServiceError as error:
+            log(error)
     if details:
         text += "\n\n" + "\n".join(details)
     if overview:
@@ -495,18 +562,19 @@ def title_card(kind, tmdb_id):
     text += "\n\n" + title_links(kind, tmdb_id, info)
     image = poster(info)
     if status == 6:
-        return text, [], image
+        return text, delete, image
     if kind == "movie":
         can_request = status in (None, 1, 7)
-        return text, [[("➕ Request this movie", f"request:movie:{tmdb_id}")]] if can_request else [], image
+        request = [[("➕ Request this movie", f"request:movie:{tmdb_id}")]] if can_request else []
+        return text, request + delete, image
     seasons = open_seasons(info)
     if not seasons:
-        return text, [], image
+        return text, delete, image
     # Telegram allows 100 buttons per message, so very long shows list the latest seasons.
     buttons = chunks([(f"Season {n}", f"request:tv:{tmdb_id}:{n}") for n in seasons[-90:]], 3)
     if len(seasons) > 1:
         buttons.append([(f"➕ All {len(seasons)} seasons", f"request:tv:{tmdb_id}:all")])
-    return text + "\n\nChoose a season to request:", buttons, image
+    return text + "\n\nChoose a season to request:", buttons + delete, image
 
 
 def service_links(up):
@@ -526,6 +594,17 @@ def service_links(up):
     )
 
 
+def uptime():
+    with open("/proc/uptime") as file:
+        return float(file.read().split()[0])
+
+
+def boot_id():
+    """Changes every time the server starts."""
+    with open("/proc/sys/kernel/random/boot_id") as file:
+        return file.read().strip()
+
+
 def disk_line():
     disk = shutil.disk_usage(MEDIA_DIR)
     return f"{size(disk.free)} free of {size(disk.total)} ({disk.used / disk.total:.0%} used)"
@@ -542,8 +621,7 @@ def cmd_status(_):
         lines.append(f"🔴 Not responding: {', '.join(down)}")
     else:
         lines.append(f"🟢 {len(up)}/{len(up)} services running")
-    with open("/proc/uptime") as file:
-        lines.append(f"⏱ Uptime: {duration(float(file.read().split()[0]))}")
+    lines.append(f"⏱ Uptime: {duration(uptime())}")
     lines.append(f"💾 Disk: {disk_line()}")
 
     def downloads():
@@ -568,19 +646,23 @@ def checked():
     return f"\n\n🕒 {full_time()}"
 
 
+SPEED_LIMITS = (2, 5, 10, 0)  # MB/s, 0 for none
+
+
 def cmd_downloading(_):
     active = sorted((t for t in torrents() if t["progress"] < 1), key=lambda t: -t["progress"])
     if not active:
         return "Nothing is downloading."
     known = downloads_info()
-    items = []
-    for torrent in active:
+    items, buttons = [], []
+    for number, torrent in enumerate(active, 1):
+        paused = False
         filled = int(torrent["progress"] * 10)
         state = torrent["state"].lower()
         if "meta" in state:
             detail = "fetching torrent info"
         elif "stopped" in state or "paused" in state:
-            detail = "paused"
+            detail, paused = "paused", True
         elif "queued" in state:
             detail = "queued"
         elif "stalled" in state:
@@ -592,13 +674,84 @@ def cmd_downloading(_):
         info = known.get(torrent["hash"].lower()) or torrent_info(torrent)
         quality = f" · {escape(info['quality'])}" if info.get("quality") else ""
         items.append(
-            f"{bold(full_title(info))}\n"
+            f"{number}. {bold(full_title(info))}\n"
             f"{'▓' * filled}{'░' * (10 - filled)} {torrent['progress']:.0%} "
             f"of {size(torrent['size'])}{quality}\n🚀 {detail}\n"
             f"👤 {escape(requested_by(info))} · 🕒 {short_time(torrent['added_on'])}\n"
         )
-    text = f"⬇️ {bold(f'Downloading ({len(active)})')}\n\n" + rows(items) + checked()
-    return text, [[("🔄 Refresh", "refresh")]]
+        if number <= MAX_ROWS:
+            toggle = ("▶️ Resume", "start") if paused else ("⏸ Pause", "stop")
+            buttons.append(
+                [
+                    (f"{toggle[0]} {number}", f"{toggle[1]}:{torrent['hash']}"),
+                    (f"❌ Cancel {number}", f"cancel:{torrent['hash']}"),
+                ]
+            )
+    limit = api("qBittorrent", "/api/v2/transfer/info")["dl_rate_limit"]
+    text = f"⬇️ {bold(f'Downloading ({len(active)})')}\n\n" + rows(items)
+    text += f"\n🚦 Speed limit: {size(limit) + '/s' if limit else 'none'}" + checked()
+    speeds = [
+        (("✓ " if limit == speed * 1024**2 else "") + (f"{speed} MB/s" if speed else "No limit"), f"limit:{speed}")
+        for speed in SPEED_LIMITS
+    ]
+    return text, [*buttons, speeds, [("🔄 Refresh", "refresh")]]
+
+
+def cancel_card(torrent):
+    """Ask what to do with an unfinished download."""
+    known = None
+    for app in INCLUDES:
+        known = known or arr_queue(app).get(torrent["hash"].lower())
+    info = describe(known) if known else torrent_info(torrent)
+    stamp = f"{torrent['hash']}:{int(time.time())}"
+    text = (
+        f"❌ {bold('Cancel this download?')}\n\n{bold(full_title(info))}\n"
+        f"📈 {torrent['progress']:.0%} of {size(torrent['size'])}\n👤 {escape(requested_by(info))}\n\n"
+        "What has been downloaded so far is deleted."
+    )
+    buttons = [[("❌ Cancel the download", f"drop:{stamp}")]]
+    if known:
+        text += (
+            "\n\n• <b>Cancel the download</b>: stop looking for it.\n"
+            "• <b>Try another release</b>: never use this one again and search for a different one."
+        )
+        buttons.append([("🔄 Try another release", f"swap:{stamp}")])
+    return text, [*buttons, [("‹ Back", "refresh")]]
+
+
+def cancel_download(torrent, search_again):
+    """Delete an unfinished download. Returns describe() of it."""
+    key = torrent["hash"].lower()
+    for app in INCLUDES:
+        records = arr_queue(app).get(key)
+        if not records:
+            continue
+        if not search_again:
+            # Otherwise the next release that appears would be downloaded again.
+            if app == "Radarr":
+                set_monitored("movie", [records[0]["movieId"]], False)
+            else:
+                set_monitored("tv", sorted({r["episodeId"] for r in records if r.get("episodeId")}), False)
+        api(
+            app,
+            "/api/v3/queue/bulk",
+            method="DELETE",
+            body={"ids": [r["id"] for r in records]},
+            removeFromClient="true",
+            blocklist="true" if search_again else "false",
+            skipRedownload="false" if search_again else "true",
+        )
+        return describe(records)
+    delete_torrents([torrent["hash"]])
+    return torrent_info(torrent)
+
+
+def set_monitored(kind, ids, monitored):
+    """ids: Radarr movies or Sonarr episodes."""
+    if kind == "movie":
+        api("Radarr", "/api/v3/movie/editor", method="PUT", body={"movieIds": ids, "monitored": monitored})
+    else:
+        api("Sonarr", "/api/v3/episode/monitor", method="PUT", body={"episodeIds": ids, "monitored": monitored})
 
 
 MEDIA_STATUS = {
@@ -657,6 +810,7 @@ def cmd_search(query):
 REQUEST_STATUS = {1: "pending", 2: "approved", 3: "declined", 4: "failed", 5: "completed"}
 
 
+CANCELLED = "Cancelled, not searching"
 RETRIED = set()  # IDs of requests searched again from Telegram, for the monitor to re-arm
 
 
@@ -664,8 +818,9 @@ def search_problem(request, queued):
     """Why an approved request is not downloading, or None if nothing is wrong.
 
     queued: describe() results for everything in the Radarr and Sonarr queues.
-    Returns kind ("unsent", "unreleased" or "missing"), text, and for "missing" the
-    Radarr or Sonarr commands that search again.
+    Returns kind ("unsent", "unreleased", "missing" or "cancelled"), text, and for the last
+    two the Radarr or Sonarr commands that search again. "cancelled" also has monitor: the
+    set_monitored() arguments needed first.
     """
     if request["status"] != 2 or request["media"]["status"] == 5:
         return None
@@ -674,21 +829,24 @@ def search_problem(request, queued):
     if request["type"] == "movie":
         if mine:
             return None
-        movie = next(iter(api("Radarr", "/api/v3/movie", tmdbId=tmdb_id)), None)
+        movie = managed("movie", tmdb_id)
         if not movie:
             return {"kind": "unsent", "text": "Not in Radarr. Check Default Server in Seerr", "commands": []}
         if movie.get("hasFile"):
             return None
+        command = {"name": "MoviesSearch", "movieIds": [movie["id"]]}
+        if not movie.get("monitored"):
+            monitor = ("movie", [movie["id"]])
+            return {"kind": "cancelled", "text": CANCELLED, "commands": [("Radarr", command)], "monitor": monitor}
         if not movie.get("isAvailable"):
             now = datetime.now(timezone.utc)
             dates = [parse_time(movie[f]) for f in ("digitalRelease", "physicalRelease") if movie.get(f)]
             soon = min((d for d in dates if d > now), default=None)
             text = "Not released yet" + (f", expected {soon:%d %b %Y}" if soon else "")
             return {"kind": "unreleased", "text": text, "commands": []}
-        command = {"name": "MoviesSearch", "movieIds": [movie["id"]]}
         return {"kind": "missing", "text": "No download found", "commands": [("Radarr", command)]}
 
-    series = next((s for s in api("Sonarr", "/api/v3/series") if s.get("tmdbId") == tmdb_id), None)
+    series = managed("tv", tmdb_id)
     if not series:
         return {"kind": "unsent", "text": "Not in Sonarr. Check Default Server in Seerr", "commands": []}
     wanted = {s["seasonNumber"] for s in request.get("seasons") or []}
@@ -699,11 +857,31 @@ def search_problem(request, queued):
         stats = season.get("statistics") or {}
         if season["seasonNumber"] in wanted and not stats.get("episodeFileCount"):
             (missing if stats.get("episodeCount") else unaired).append(season["seasonNumber"])
+
+    def searches(numbers):
+        return [("Sonarr", {"name": "SeasonSearch", "seriesId": series["id"], "seasonNumber": n}) for n in numbers]
+
     if missing:
-        commands = [
-            ("Sonarr", {"name": "SeasonSearch", "seriesId": series["id"], "seasonNumber": n}) for n in missing
+        text = f"No download found for {season_label(missing)}"
+        return {"kind": "missing", "text": text, "commands": searches(missing)}
+    if unaired:
+        now = datetime.now(timezone.utc)
+        stopped = [
+            e
+            for e in api("Sonarr", "/api/v3/episode", seriesId=series["id"])
+            if e["seasonNumber"] in unaired
+            and not e["monitored"]
+            and e.get("airDateUtc")
+            and parse_time(e["airDateUtc"]) <= now
         ]
-        return {"kind": "missing", "text": f"No download found for {season_label(missing)}", "commands": commands}
+        if stopped:
+            seasons = sorted({e["seasonNumber"] for e in stopped})
+            return {
+                "kind": "cancelled",
+                "text": f"{CANCELLED}: {season_label(seasons)}",
+                "commands": searches(seasons),
+                "monitor": ("tv", [e["id"] for e in stopped]),
+            }
     if unaired:
         return {"kind": "unreleased", "text": f"Not aired yet: {season_label(unaired)}", "commands": []}
     return None
@@ -725,7 +903,7 @@ def request_progress(request, active, problem):
             parts.append(f"{label} {torrent['progress']:.0%}")
     parts = ["Downloading: " + ", ".join(sorted(parts))] if parts else []
     if problem:
-        parts.append(("🔍 " if problem["kind"] == "missing" else "⏳ ") + problem["text"])
+        parts.append({"missing": "🔍 ", "cancelled": "❌ "}.get(problem["kind"], "⏳ ") + problem["text"])
     if parts:
         return "\n".join(parts)
     return {4: "Partly available", 5: "Available"}.get(request["media"]["status"], "Approved")
@@ -755,7 +933,7 @@ def cmd_requests(_):
             log(error)
         # The first search takes a moment, so a fresh request is not a failure yet.
         asked = parse_time(request.get("updatedAt") or request["createdAt"]).timestamp()
-        if problem and problem["kind"] != "unreleased" and time.time() - asked < RETRY_WAIT:
+        if problem and problem["kind"] in ("missing", "unsent") and time.time() - asked < RETRY_WAIT:
             problem = {"kind": "searching", "text": "Searching for a download", "commands": []}
         if problem and problem["commands"]:
             buttons.append([(f"🔄 Search again {number}", f"retry:{request['id']}")])
@@ -835,6 +1013,11 @@ def subtitle_summary(files):
     return ", ".join(f"{names[code]} {counts[code]}/{len(files)}" for code in order)
 
 
+def provider_ids(item):
+    """A Jellyfin item's IDs on other sites, by lowercase site name."""
+    return {key.lower(): str(value) for key, value in (item.get("ProviderIds") or {}).items()}
+
+
 def library_entry(item, people, added):
     title = escape(titled(item["Name"], item.get("ProductionYear")))
     lines = [f'<a href="{escape(watch_link(item["Id"]))}">{title}</a>']
@@ -856,13 +1039,12 @@ def library_entry(item, people, added):
             seasons[number] = seasons.get(number, 0) + 1
         known = sorted(n for n in seasons if n is not None)
         lines.append("🎞 " + (", ".join(f"S{n:02} ({seasons[n]} episode{'' if seasons[n] == 1 else 's'})" for n in known) or "No episodes"))
-    ids = {key.lower(): str(value) for key, value in (item.get("ProviderIds") or {}).items()}
-    key = (kind, ids.get("tmdb"))
+    key = (kind, provider_ids(item).get("tmdb"))
     # Files copied in by hand have no import, so use the date Jellyfin has for them.
     when = added.get(key) or max((f["DateCreated"] for f in files if f.get("DateCreated")), default=None)
     who = "Unknown"
     if people is not None:
-        who = ", ".join(sorted(people.get(key, []))) or "Not from a request"
+        who = ", ".join(sorted(people.get(key, []))) or NO_REQUEST
     lines.append(f"👤 {escape(who)}" + (f" · 🕒 {short_time(when)}" if when else ""))
     if files:
         lines.append(f"💬 {escape(subtitle_summary(files))}")
@@ -879,7 +1061,12 @@ def cmd_library(query, page=0):
     found = api("Jellyfin", "/Items", StartIndex=page * LIBRARY_PAGE, Limit=LIBRARY_PAGE, **params)
     total = found["TotalRecordCount"]
     people, added = library_history()
-    items = [library_entry(item, people, added) for item in found["Items"]]
+    items, numbers = [], []
+    for number, item in enumerate(found["Items"], page * LIBRARY_PAGE + 1):
+        items.append(f"{number}. {library_entry(item, people, added)}")
+        tmdb_id = provider_ids(item).get("tmdb")
+        if tmdb_id:
+            numbers.append((str(number), f"pick:{'movie' if item['Type'] == 'Movie' else 'tv'}:{tmdb_id}"))
     parts = [f"📚 {bold(f'Library ({total})')}"]
     if items:
         parts.append("\n\n".join(items))
@@ -897,10 +1084,95 @@ def cmd_library(query, page=0):
         buttons.append(("‹ Previous", f"library:{page - 1}:{query}"))
     if (page + 1) * LIBRARY_PAGE < total:
         buttons.append(("Next ›", f"library:{page + 1}:{query}"))
-    keyboard = [buttons] if buttons else []
+    if numbers:
+        parts.append("Tap a number for details or to delete.")
+    keyboard = chunks(numbers, 5) + ([buttons] if buttons else [])
+    if items:
+        keyboard.append([LARGEST_BUTTON])
     if waiting:
         keyboard.append([("🔄 Scan Jellyfin now", "scan")])
     return "\n\n".join(parts), keyboard
+
+
+LARGEST_BUTTON = ("💾 Largest titles", "largest")
+
+
+def largest():
+    """The titles that use the most space, to choose what to delete."""
+    found = []
+    for app, path, kind in (("Radarr", "movie", "movie"), ("Sonarr", "series", "tv")):
+        found += [(disk_size(title), kind, title) for title in api(app, f"/api/v3/{path}")]
+    found = sorted((f for f in found if f[0]), key=lambda f: -f[0])
+    if not found:
+        return "Radarr and Sonarr have no files yet.", []
+    items, buttons = [], []
+    for number, (used, kind, title) in enumerate(found[:MAX_ROWS], 1):
+        icon = "🎬" if kind == "movie" else "📺"
+        items.append(f"{number}. {icon} {bold(titled(title['title'], title.get('year')))} – {size(used)}")
+        if title.get("tmdbId"):
+            buttons.append((str(number), f"pick:{kind}:{title['tmdbId']}"))
+    text = f"💾 {bold('Largest titles')}\n{disk_line()}\n\n" + "\n".join(items)
+    return text + "\n\nTap a number for details or to delete.", chunks(buttons, 5)
+
+
+def delete_card(kind, tmdb_id):
+    """Ask before deleting a title, or None when Radarr and Sonarr do not have it."""
+    title = managed(kind, tmdb_id)
+    if not title:
+        return None
+    count = len(title_torrents(kind, title))
+    lines = [
+        f"🗑 {bold('Delete this title?')}",
+        "",
+        bold(f"{'🎬' if kind == 'movie' else '📺'} {titled(title['title'], title.get('year'))}"),
+        f"💾 {size(disk_size(title))} on disk" + ("" if kind == "movie" else ", every season"),
+        f"🧲 {count} torrent{'' if count == 1 else 's'} in qBittorrent",
+        "",
+        "The files, their torrents and the request are deleted for everyone. This cannot be undone.",
+    ]
+    target = f"{kind}:{tmdb_id}"
+    buttons = [[("🗑 Yes, delete", f"erase:{target}:{int(time.time())}"), ("‹ Keep it", f"card:{target}")]]
+    return "\n".join(lines), buttons
+
+
+def delete_title(kind, tmdb_id, who):
+    """Delete a title everywhere. Returns the message about it, or None when it is gone.
+
+    Raises before anything is deleted, or when Radarr or Sonarr refuses. Later steps that
+    fail are listed in the message.
+    """
+    title = managed(kind, tmdb_id)
+    if not title:
+        return None
+    # The library files are hard links to the torrents, so the space is only freed once both
+    # are gone. The history that connects them disappears with the title, so read it first.
+    hashes = title_torrents(kind, title)
+    app, path = ("Radarr", "movie") if kind == "movie" else ("Sonarr", "series")
+    api(app, f"/api/v3/{path}/{title['id']}", method="DELETE", deleteFiles="true")
+    failed = []
+
+    def forget_request():
+        media = api("Seerr", f"/api/v1/{kind}/{tmdb_id}").get("mediaInfo")
+        if media:
+            api("Seerr", f"/api/v1/media/{media['id']}", method="DELETE")
+
+    for label, step in (
+        ("torrents (the space is not free yet)", lambda: hashes and delete_torrents(hashes)),
+        ("request in Seerr", forget_request),
+        ("Jellyfin entry", lambda: forget_in_jellyfin(kind, tmdb_id, titled(title["title"], title.get("year")))),
+    ):
+        try:
+            step()
+        except ServiceError as error:
+            log(error)
+            failed.append(label)
+    name = f"{'🎬' if kind == 'movie' else '📺'} {titled(title['title'], title.get('year'))}"
+    details = [
+        ("💾 Size", size(disk_size(title))),
+        ("🧲 Torrents", len(hashes)),
+        ("⚠️ Failed", ", ".join(failed)),
+    ]
+    return notice("🗑 TITLE DELETED", name, who, None, details)
 
 
 def not_in_jellyfin(query):
@@ -908,7 +1180,7 @@ def not_in_jellyfin(query):
     known = set()
     for item in jellyfin_titles():
         known.add(item["Name"].lower())
-        known |= {(k.lower(), str(v)) for k, v in (item.get("ProviderIds") or {}).items()}
+        known |= set(provider_ids(item).items())
     waiting = []
     for app, path, icon in (("Radarr", "movie", "🎬"), ("Sonarr", "series", "📺")):
         try:
@@ -1031,7 +1303,7 @@ def cmd_subtitles(_):
 
 
 def cmd_disk(_):
-    return f"💾 {disk_line()}" + checked()
+    return f"💾 {disk_line()}" + checked(), [[LARGEST_BUTTON]]
 
 
 def cmd_health(_):
@@ -1051,15 +1323,15 @@ def cmd_help(_):
 
 COMMANDS = {
     "status": (cmd_status, "Server overview"),
-    "downloading": (cmd_downloading, "Active downloads, progress and time left"),
+    "downloading": (cmd_downloading, "Active downloads: progress, pause, cancel, speed limit"),
     "search": (cmd_search, "Find and request a title: /search dune"),
     "requests": (cmd_requests, "Recent requests and their status"),
-    "library": (cmd_library, "Everything on the server, or find one: /library dune"),
+    "library": (cmd_library, "Everything on the server, details and delete: /library dune"),
     "recent": (cmd_recent, "Recently added, ready to watch"),
     "upcoming": (cmd_upcoming, "Releases in the next 14 days"),
     "watching": (cmd_watching, "Who is watching what on Jellyfin"),
     "subtitles": (cmd_subtitles, "Titles missing Vietnamese subtitles"),
-    "disk": (cmd_disk, "Free disk space"),
+    "disk": (cmd_disk, "Free disk space and the largest titles"),
     "health": (cmd_health, "Each service and its warnings"),
     "help": (cmd_help, "List of commands"),
 }
@@ -1133,12 +1405,30 @@ def press(data, message, user):
                 raise
             log("message not edited:", error)
 
+    def show_downloads():
+        reply = cmd_downloading("")
+        edit(*((reply, []) if isinstance(reply, str) else reply))
+
+    def announce(text, buttons=()):
+        """Show the result here and tell the other chats."""
+        edit(text, buttons)
+        for other in CHAT_IDS - {str(chat_id)}:
+            try:
+                send(other, text)
+            except Exception as error:
+                log("could not tell the other chats:", error)
+
     if action == "pick":
         send(chat_id, *title_card(*args))
         return None
+    if action == "card":
+        edit(*title_card(*args))
+        return None
+    if action == "largest":
+        send(chat_id, *largest())
+        return None
     if action == "refresh":
-        reply = cmd_downloading("")
-        edit(*((reply, []) if isinstance(reply, str) else reply))
+        show_downloads()
         return None
     if action == "library":
         edit(*cmd_library(":".join(args[1:]), int(args[0])))
@@ -1146,6 +1436,58 @@ def press(data, message, user):
     if str(user["id"]) not in ADMIN_IDS:
         return f"You do not have permission to do this. Your user ID: {user['id']}"
     who = user.get("first_name") or str(user["id"])
+
+    if action in ("drop", "swap", "erase") and time.time() - int(args[-1]) > CONFIRM_WAIT:
+        edit("⌛ This confirmation has expired. Nothing was changed.", [])
+        return None
+
+    if action in ("stop", "start", "cancel", "drop", "swap"):
+        torrent = next((t for t in torrents() if t["hash"] == args[0] and t["progress"] < 1), None)
+        if not torrent:
+            show_downloads()
+            return "This download has finished or is gone."
+        if action == "cancel":
+            edit(*cancel_card(torrent))
+            return None
+        if action in ("stop", "start"):
+            api("qBittorrent", f"/api/v2/torrents/{action}", form={"hashes": torrent["hash"]})
+            log(action, "torrent", torrent["hash"], "by user", user["id"])
+            time.sleep(1)  # qBittorrent takes a moment to show the new state
+            show_downloads()
+            return None
+        info = cancel_download(torrent, search_again=action == "swap")
+        log("cancel" if action == "drop" else "replace", "torrent", torrent["hash"], "by user", user["id"])
+        if action == "swap":
+            outcome = "Searching for another release"
+        else:
+            outcome = "Not searching any more" if info.get("tmdb") else None
+            if requested_by(info) not in (NO_REQUEST, "Unknown"):
+                outcome += ". /requests can search again"
+        details = [("📈 Progress", f"{torrent['progress']:.0%} of {size(torrent['size'])}"), ("🔎 Next", outcome)]
+        announce(
+            notice("❌ DOWNLOAD CANCELLED", full_title(info), who, None, details), [[("⬇️ Downloads", "refresh")]]
+        )
+        return None
+    if action == "limit":
+        speed = int(args[0])
+        api("qBittorrent", "/api/v2/transfer/setDownloadLimit", form={"limit": speed * 1024**2})
+        log("speed limit", speed, "MB/s by user", user["id"])
+        show_downloads()
+        return None
+    if action == "delete":
+        card = delete_card(*args)
+        if not card:
+            return "This title is not in Radarr or Sonarr any more."
+        edit(*card)
+        return None
+    if action == "erase":
+        kind, tmdb_id = args[:2]
+        text = delete_title(kind, tmdb_id, who)
+        if not text:
+            return "This title is already deleted."
+        log("delete", kind, tmdb_id, "by user", user["id"])
+        announce(text)
+        return None
 
     if action == "retry":
         request = api("Seerr", f"/api/v1/request/{args[0]}")
@@ -1155,6 +1497,8 @@ def press(data, message, user):
             return "Nothing to search for: it is downloading or already here."
         if not problem["commands"]:
             return problem["text"]
+        if "monitor" in problem:
+            set_monitored(*problem["monitor"], True)
         for app, command in problem["commands"]:
             api(app, "/api/v3/command", body=command)
         RETRIED.add(request["id"])
@@ -1197,9 +1541,11 @@ def press(data, message, user):
                 return "Already requested."
             body["seasons"] = seasons
             label = season_label(seasons)
-        elif not title_card(kind, tmdb_id)[1]:
-            edit(*title_card(kind, tmdb_id))
-            return "Already requested."
+        else:
+            card = title_card(kind, tmdb_id)
+            if not any(button.startswith("request:") for row in card[1] for _, button in row):
+                edit(*card)
+                return "Already requested."
         api("Seerr", "/api/v1/request", body=body)
         log("request", kind, tmdb_id, body.get("seasons", ""), "by user", user["id"])
         text, buttons, image = title_card(kind, tmdb_id)
@@ -1259,6 +1605,7 @@ class Monitor:
         self.state.setdefault("alerts", {})
         self.state.setdefault("groups", {})
         self.next_search_check = 0
+        self.next_heartbeat = 0
 
     def save(self):
         with open(STATE_FILE + ".tmp", "w") as file:
@@ -1308,6 +1655,7 @@ class Monitor:
             self.check_history,
             self.check_imports,
             self.check_searches,
+            self.check_watching,
             self.check_disk,
         ):
             try:
@@ -1319,15 +1667,14 @@ class Monitor:
 
     def check_power(self):
         state, now = self.state, time.time()
-        with open("/proc/sys/kernel/random/boot_id") as file:
-            boot_id = file.read().strip()
+        boot = boot_id()
         gap = now - state.get("last_seen", now)
-        rebooted = state.get("boot_id") != boot_id
+        rebooted = state.get("boot_id") != boot
         if rebooted or gap > OFFLINE_AFTER:
             state["starting"] = {"since": now, "gap": gap, "rebooted": rebooted}
             # Time spent switched off must not count towards unsent alerts.
             state["alerts"] = {k: v for k, v in state["alerts"].items() if v["sent"]}
-        state.update(boot_id=boot_id, last_seen=now)
+        state.update(boot_id=boot, last_seen=now)
 
         up = check_services()
         down = [name for name, ok in up.items() if not ok]
@@ -1337,8 +1684,7 @@ class Monitor:
                 return
             moment = starting["since"]
             if starting["rebooted"]:
-                with open("/proc/uptime") as file:
-                    moment = now - float(file.read().split()[0])
+                moment = now - uptime()
             was_off = starting["gap"] > OFFLINE_AFTER
             self.notify(
                 notice(
@@ -1455,6 +1801,8 @@ class Monitor:
                 event = record["eventType"]
                 if record["id"] <= last or event not in ("downloadFolderImported", "downloadFailed"):
                     continue
+                if (record.get("data") or {}).get("message") == MARKED_FAILED:
+                    continue  # "Try another release" already told everyone
                 key = f"{event}:{record.get('downloadId') or app + str(record['id'])}"
                 group = groups.setdefault(key, {"event": event, "records": []})
                 group["updated"] = now
@@ -1570,7 +1918,7 @@ class Monitor:
         problems = {}
         for request in requests(100):
             problem = search_problem(request, queued)
-            if not problem:
+            if not problem or problem["kind"] == "cancelled":
                 continue
             info = api("Seerr", f"/api/v1/{request['type']}/{request['media']['tmdbId']}")
             name = info.get("title") or info.get("name") or "?"
@@ -1599,18 +1947,74 @@ class Monitor:
         self.alert("search", problems, after=SEARCH_WAIT)
         self.next_search_check = now + SEARCH_CHECK
 
+    def check_watching(self):
+        """Tell when someone starts a movie or show. The next episodes are not announced."""
+        now, first_run = time.time(), "watching" not in self.state
+        seen = self.state.setdefault("watching", {})
+        for session in now_playing():
+            item, play = session["NowPlayingItem"], session.get("PlayState") or {}
+            if item.get("Type") not in ("Movie", "Episode"):
+                continue
+            title_id = item.get("SeriesId") or item["Id"]
+            key = f"{session.get('UserId')}:{title_id}"
+            new = key not in seen
+            seen[key] = now
+            if not new or first_run:
+                continue
+            name = f"🎬 {titled(item['Name'], item.get('ProductionYear'))}"
+            episode = None
+            if item["Type"] == "Episode":
+                name = f"📺 {item.get('SeriesName') or item['Name']}"
+                numbers = (item.get("ParentIndexNumber"), item.get("IndexNumber"))
+                episode = item["Name"]
+                if None not in numbers:
+                    episode = "S{:02}E{:02} – {}".format(*numbers, episode)
+            position = play.get("PositionTicks") or 0
+            part = position / item["RunTimeTicks"] if item.get("RunTimeTicks") else 0
+            details = [
+                ("🎞 Episode", episode),
+                ("📱 Device", session.get("DeviceName")),
+                ("📈 Continues from", f"{part:.0%}" if part >= 0.05 else None),
+            ]
+            text = notice("▶️ STARTED WATCHING", name, session.get("UserName") or "Unknown", now, details)
+            text += f'\n🔗 <a href="{escape(watch_link(item["Id"]))}">Open in Jellyfin</a>'
+            self.notify(text, [], self.watching_poster(item["Type"], title_id))
+        for key in [k for k, last in seen.items() if now - last > WATCH_GAP]:
+            del seen[key]
+
+    def watching_poster(self, item_type, title_id):
+        try:
+            found = api("Jellyfin", "/Items", Ids=title_id, Fields="ProviderIds")["Items"]
+            tmdb_id = provider_ids(found[0]).get("tmdb") if found else None
+            if tmdb_id:
+                return poster(api("Seerr", f"/api/v1/{'movie' if item_type == 'Movie' else 'tv'}/{tmdb_id}"))
+        except ServiceError as error:
+            log(error)
+        return None
+
     def check_disk(self):
         free = shutil.disk_usage(MEDIA_DIR).free / 1024**3
         alerted = "disk:low" in self.state["alerts"]
         # Clear only once there is 10% more room, so it does not flip back and forth.
         low = free < LOW_DISK_GB * (1.1 if alerted else 1)
         details = [("📊 Free space", disk_line()), ("⚠️ Warning below", f"{LOW_DISK_GB:g} GB")]
-        problem = ("💾 DISK ALMOST FULL", "🖥 Media drive", "System", details, None)
+        problem = ("💾 DISK ALMOST FULL", "🖥 Media drive", "System", details, None, [[LARGEST_BUTTON]])
         self.alert("disk", {"low": problem} if low else {}, after=0)
+
+    def heartbeat(self):
+        if not HEALTHCHECK_URL or time.time() < self.next_heartbeat:
+            return
+        self.next_heartbeat = time.time() + HEARTBEAT
+        try:
+            fetch(HEALTHCHECK_URL, timeout=10)
+        except Exception as error:
+            # The address is a secret and some errors repeat it, so log only the kind.
+            log("heartbeat failed:", getattr(error, "code", type(error).__name__))
 
     def run(self):
         while True:
             self.poll()
+            self.heartbeat()
             try:
                 self.save()
                 self.flush()

@@ -256,7 +256,7 @@ E:\media\tvshows\Show Name\Season 01\Show Name S01E01.mkv</code></pre></div>
 <p>The CPU and memory figures are for Docker's environment, not all of Windows. To change the layout, edit <code>homepage/services.yaml</code>.</p>
 
 <h2 id="telegram">10. Telegram bot</h2>
-<p>Optional. The bot sends a message when someone makes a request, a download finishes or something breaks, and it answers questions about the server. It uses the API keys from the earlier steps.</p>
+<p>Optional. The bot sends a message when someone makes a request or starts watching, a download finishes or something breaks, and it answers questions about the server. It uses the API keys from the earlier steps.</p>
 <ol>
 <li>In Telegram, open <a href="https://t.me/BotFather">@BotFather</a> and send <code>/newbot</code>. Choose a name and a username that ends in <code>bot</code>.</li>
 <li>In <code>.env</code>, paste the token after <code>TELEGRAM_TOKEN=</code> and add the bot to the profiles. If your <code>.env</code> is older and has no <code>TELEGRAM_</code> lines, copy them from <code>.env.example</code>.</li>
@@ -274,14 +274,14 @@ E:\media\tvshows\Show Name\Season 01\Show Name S01E01.mkv</code></pre></div>
 <div class="tbl"><table>
 <tr><th>Command</th><th>What it shows</th></tr>
 <tr><td><code>/status</code></td><td>Services, downloads, pending requests and disk space</td></tr>
-<tr><td><code>/downloading</code></td><td>Progress, speed, time left and who asked for it, with a button to refresh</td></tr>
+<tr><td><code>/downloading</code></td><td>Progress, speed, time left and who asked for it, with buttons to pause, resume, cancel or limit the speed</td></tr>
 <tr><td><code>/search dune</code></td><td>Matching titles with rating, genres and summary, and buttons to request them</td></tr>
 <tr><td><code>/requests</code></td><td>Recent requests and their download progress, with buttons to approve, decline or search again</td></tr>
-<tr><td><code>/library</code>, <code>/library dune</code></td><td>Everything on the server, or one title: who requested it, when it was added and its subtitles, with links to Jellyfin</td></tr>
+<tr><td><code>/library</code>, <code>/library dune</code></td><td>Everything on the server, or one title: who requested it, when it was added and its subtitles, with links to Jellyfin. Tap a number for details or to delete the title</td></tr>
 <tr><td><code>/recent</code>, <code>/upcoming</code></td><td>What was just added, and what comes out in the next 14 days</td></tr>
 <tr><td><code>/watching</code></td><td>Who is watching what</td></tr>
 <tr><td><code>/subtitles</code></td><td>Titles missing Vietnamese subtitles, with a button to search for them now</td></tr>
-<tr><td><code>/disk</code>, <code>/health</code></td><td>Free space, and each service with its warnings</td></tr>
+<tr><td><code>/disk</code>, <code>/health</code></td><td>Free space and the largest titles, and each service with its warnings</td></tr>
 </table></div>
 <h3>Request a title from Telegram</h3>
 <ol>
@@ -291,9 +291,33 @@ E:\media\tvshows\Show Name\Season 01\Show Name S01E01.mkv</code></pre></div>
 <li>Wait for the messages: <i>Download started</i>, <i>Download finished</i>, then <i>Ready to watch</i>. Send <code>/downloading</code> to see the progress.</li>
 </ol>
 <p>If no download starts within 30 minutes, the bot says so and offers a <b>Search again</b> button. You can also open the title in Radarr or Sonarr and use <b>Interactive Search</b> to see what was found and why it was rejected.</p>
-<div class="note"><b>Who can use it:</b> only the chats in <code>TELEGRAM_CHAT_ID</code>, separated by commas. Anyone whose private chat is listed can also request, approve, decline, search for subtitles and scan Jellyfin. For a group, everyone can use the commands, but only the user IDs in <code>TELEGRAM_ADMIN_IDS</code> can press those buttons.</div>
+<h3>Pause, cancel or slow down downloads</h3>
+<p>Send <code>/downloading</code>. Each download has a <b>Pause</b> and a <b>Cancel</b> button, and the row below sets a speed limit for all downloads, for example while someone is watching away from home. The limit stays until you tap <b>No limit</b>.</p>
+<p><b>Cancel</b> first asks what you want:</p>
+<ul>
+<li><b>Cancel the download</b> deletes it and stops looking for the title. To get it later, tap <b>Search again</b> in <code>/requests</code>.</li>
+<li><b>Try another release</b> deletes it, never uses that release again and searches for a different one. Use this when a download is stuck or has the wrong audio.</li>
+</ul>
+<h3>Delete a title and free up space</h3>
+<ol>
+<li>Send <code>/disk</code> and tap <b>Largest titles</b>, or send <code>/library</code>.</li>
+<li>Tap the title's number, then <b>Delete</b>.</li>
+<li>Check the name and size, and tap <b>Yes, delete</b> within five minutes.</li>
+</ol>
+<p>This deletes the files, their torrents and the Seerr request, so the space is free at once and the title can be requested again. It can't be undone. A show is deleted with all its seasons. Titles you copied in by hand, without Radarr or Sonarr, have to be deleted in Windows.</p>
+<div class="note"><b>Who can use it:</b> only the chats in <code>TELEGRAM_CHAT_ID</code>, separated by commas. Anyone whose private chat is listed can also request, approve, decline, pause, cancel, delete, search for subtitles and scan Jellyfin. For a group, everyone can use the commands, but only the user IDs in <code>TELEGRAM_ADMIN_IDS</code> can press those buttons.</div>
 <div class="note warn"><b>Keep the token private.</b> Anyone who has it can control your bot. If it leaks, send <code>/revoke</code> to BotFather and put the new token in <code>.env</code>.</div>
-<p>The bot runs on this PC, so it can't warn you while the PC is off. It tells you how long the server was offline after the next start.</p>
+<h3>Get told when the server is off</h3>
+<p>The bot runs on this PC, so it can't warn you while the PC is off, asleep or without internet. It only tells you how long the server was offline after the next start. To hear about it right away, let a free outside service watch the bot: the bot pings it every minute, and it messages you when the pings stop.</p>
+<p>The outside service never connects to your PC, so you don't open any port. The bot only sends it an empty web request that means "still running". It can't see your apps or files. If a single app such as Radarr stops, the pings continue and the bot itself sends <i>Service down</i>.</p>
+<ol>
+<li>Create a free account at <a href="https://healthchecks.io">healthchecks.io</a>.</li>
+<li>A new account already has a check called <i>My First Check</i>. Click it, rename it to <i>Media server</i>, and change its schedule to a <b>Period</b> of 5 minutes and a <b>Grace Time</b> of 10 minutes.</li>
+<li>In Telegram, open <a href="https://t.me/HealthchecksBot">@HealthchecksBot</a>, send <code>/start</code> and open the link it replies with. Select your project and click <b>Connect Telegram</b>.</li>
+<li>Back on healthchecks.io, open <b>Checks</b>. The address is in the <b>Ping URL</b> column and starts with <code>https://hc-ping.com/</code>. Copy it and paste it in <code>.env</code>, in the <code>media-stack</code> folder, after <code>HEALTHCHECK_URL=</code>. If your <code>.env</code> has no such line, add it.</li>
+<li>Run <code>docker compose up -d</code>. Within two minutes the check turns green.</li>
+</ol>
+<p>To try it, run <code>docker stop telegram-bot</code>. A message arrives after about 15 minutes. Then run <code>docker start telegram-bot</code>, and you get another one that it is back. You also get the alert when you turn the PC off on purpose. Keep the URL private, because anyone who has it can send false pings.</p>
 
 <h2 id="test">11. Test everything</h2>
 <ol>
@@ -370,6 +394,7 @@ E:\media\tvshows\Show Name\Season 01\Show Name S01E01.mkv</code></pre></div>
 <p>The path mapping is needed because Jellyfin sees the same folder as <code>/data</code>.</p>
 <h3>The drive fills up quickly</h3>
 <p>A torrent that is still seeding can take up space twice, once in <code>torrents</code> and once in your library. Remove torrents in qBittorrent when you've finished seeding them.</p>
+<p>Deleting a movie only in Jellyfin, Radarr or Windows may not free any space, because the torrent still holds the same file. Delete the torrent too, or use <b>Delete</b> in the Telegram bot, which removes both.</p>
 
 <h2 id="commands">Everyday commands</h2>
 <p>Run these from the <code>media-stack</code> folder.</p>

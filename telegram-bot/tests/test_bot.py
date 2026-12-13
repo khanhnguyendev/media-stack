@@ -1,0 +1,633 @@
+"""Tests for the Telegram bot. They use made-up data and never contact a real service.
+
+Run from the repository folder:
+  docker run --rm -v "./telegram-bot:/app:ro" python:3.14-alpine python -B -m unittest discover -s /app/tests
+"""
+
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+import urllib.error
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import bot
+
+ADMIN, GUEST = 1, 2
+HASH = "a" * 40
+MOVIE = {"title": "Example Movie", "year": 2020, "tmdbId": 100}
+SERIES = {"title": "Example Show", "year": 2010, "tmdbId": 200}
+
+
+class FakeServices:
+    """Stands in for bot.api() and bot.telegram(), and records every change."""
+
+    def __init__(self):
+        self.calls = []  # (service, method, path, body or form, params)
+        self.messages = []  # (Telegram method, arguments)
+        self.broken = set()  # (service, method) pairs that fail
+        self.torrents = []
+        self.queue = {"Radarr": [], "Sonarr": []}
+        self.history = {"Radarr": [], "Sonarr": []}
+        self.movies, self.series, self.episodes = [], [], []
+        self.requests = []
+        self.media = {}  # (kind, TMDB ID) -> Seerr mediaInfo
+        self.jellyfin = []
+        self.sessions = []
+        self.limit = 0
+
+    def api(self, service, path, body=None, method=None, form=None, **params):
+        method = method or ("GET" if body is None and form is None else "POST")
+        if (service, method) in self.broken:
+            raise bot.ServiceError(f"{service}: broken")
+        if method != "GET":
+            self.calls.append((service, method, path, form if body is None else body, params))
+            return self.change(service, path, form, params)
+        return self.read(service, path, params)
+
+    def change(self, service, path, form, params):
+        if path == "/api/v2/transfer/setDownloadLimit":
+            self.limit = form["limit"]
+        if path in ("/api/v2/torrents/stop", "/api/v2/torrents/start"):
+            for torrent in self.torrents:
+                if torrent["hash"] == form["hashes"]:
+                    torrent["state"] = "stoppedDL" if path.endswith("stop") else "downloading"
+        if path.startswith("/api/v3/movie/") and path.split("/")[-1].isdigit():
+            self.movies = []
+
+    def read(self, service, path, params):
+        if service in ("Radarr", "Sonarr"):
+            if path == "/api/v3/queue":
+                return {"records": self.queue[service]}
+            if path == "/api/v3/history":
+                return {"records": self.history[service]}
+            if path in ("/api/v3/history/movie", "/api/v3/history/series"):
+                return self.history[service]
+            if path == "/api/v3/movie":
+                return [m for m in self.movies if str(m["tmdbId"]) == str(params.get("tmdbId", m["tmdbId"]))]
+            if path == "/api/v3/series":
+                return self.series
+            if path == "/api/v3/episode":
+                return self.episodes
+        if service == "qBittorrent":
+            return {"dl_rate_limit": self.limit} if path.endswith("transfer/info") else self.torrents
+        if service == "Jellyfin" and path == "/Items":
+            items = self.jellyfin
+            if "Ids" in params:
+                items = [i for i in items if i["Id"] == params["Ids"]]
+            return {"Items": items, "TotalRecordCount": len(items)}
+        if service == "Jellyfin" and path == "/Sessions":
+            return self.sessions
+        if service == "Seerr":
+            if path == "/api/v1/request":
+                return {"results": self.requests}
+            if path.startswith("/api/v1/request/"):
+                return next(r for r in self.requests if r["id"] == int(path.split("/")[-1]))
+            if path == "/api/v1/search":
+                return {"results": [{"mediaType": "movie", "id": 100, "title": "Example <Movie>"}]}
+            if path.startswith("/api/v1/genres/"):
+                return []
+            kind, tmdb_id = path.split("/")[-2:]
+            info = {"title": "Example Movie", "releaseDate": "2020-01-01", "mediaInfo": self.media.get((kind, tmdb_id))}
+            if kind == "tv":
+                info = {"name": "Example Show", "firstAirDate": "2010-01-01", "mediaInfo": self.media.get((kind, tmdb_id))}
+                info["seasons"] = [{"seasonNumber": n, "episodeCount": 10} for n in (0, 1, 2)]
+            return info
+        raise AssertionError(f"unexpected request: {service} {path}")
+
+    def telegram(self, method, http_timeout=15, **body):
+        self.messages.append((method, body))
+
+    def changes(self, service=None):
+        return [(m, p) for s, m, p, _, _ in self.calls if service in (None, s)]
+
+
+def torrent(**changes):
+    base = {
+        "hash": HASH, "name": "Example.Movie.2020", "progress": 0.5, "state": "downloading", "dlspeed": 1024**2,
+        "eta": 60, "size": 1024**3, "added_on": 1000, "completion_on": -1, "category": "radarr",
+    }  # fmt: skip
+    return base | changes
+
+
+def movie_record(**changes):
+    quality = {"quality": {"name": "Bluray-1080p"}}
+    return {"id": 7, "movieId": 5, "downloadId": HASH.upper(), "movie": MOVIE, "quality": quality} | changes
+
+
+def show_record(episode, **changes):
+    numbers = {"seasonNumber": 1, "episodeNumber": episode}
+    base = {"id": episode, "seriesId": 6, "episodeId": 60 + episode, "downloadId": HASH.upper()}
+    return base | {"series": SERIES, "episode": numbers} | changes
+
+
+def seerr_request(**changes):
+    base = {
+        "id": 11, "type": "movie", "status": 2, "createdAt": "2020-01-01T00:00:00Z", "seasons": [],
+        "media": {"tmdbId": 100, "status": 3}, "requestedBy": {"displayName": "Alex"},
+    }  # fmt: skip
+    return base | changes
+
+
+class BotTest(unittest.TestCase):
+    def setUp(self):
+        self.fake = FakeServices()
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        self.patch(
+            api=self.fake.api,
+            telegram=self.fake.telegram,
+            fetch=mock.Mock(side_effect=AssertionError("the tests must not use the network")),
+            log=lambda *args: None,
+            check_services=lambda: dict.fromkeys(bot.SERVICES, True),
+            uptime=lambda: 3600.0,
+            boot_id=lambda: "boot-1",
+            CHAT_IDS={"1", "2"},
+            ADMIN_IDS={"1"},
+            LAN_IP="192.0.2.1",
+            MEDIA_DIR=self.folder.name,
+            STATE_FILE=os.path.join(self.folder.name, "state.json"),
+            LOW_DISK_GB=0,
+            HEALTHCHECK_URL="",
+            GENRES={},
+            RETRIED=set(),
+        )
+        sleep = mock.patch.object(bot.time, "sleep")
+        sleep.start()
+        self.addCleanup(sleep.stop)
+
+    def patch(self, **values):
+        for name, value in values.items():
+            patcher = mock.patch.object(bot, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def press(self, data, user=ADMIN):
+        """Press a button. Returns the text of the pop-up."""
+        self.assertLessEqual(len(data.encode()), 64, "Telegram refuses longer button data")
+        message = {"chat": {"id": 1}, "message_id": 9}
+        bot.handle_button({"id": "q", "data": data, "from": {"id": user, "first_name": "Alex"}, "message": message})
+        method, answer = self.fake.messages.pop()
+        self.assertEqual(method, "answerCallbackQuery")
+        return answer["text"]
+
+    def last(self):
+        return self.fake.messages[-1][1]
+
+    def button(self, label):
+        """The data of a button in the newest message that has one with this label."""
+        for _, body in reversed(self.fake.messages):
+            for row in body.get("reply_markup", {}).get("inline_keyboard", []):
+                for button in row:
+                    if label in button["text"]:
+                        return button["callback_data"]
+        self.fail(f"no button {label!r}")
+
+    def command(self, text, chat=1):
+        bot.handle({"chat": {"id": chat}, "text": text})
+
+
+class FormattingTest(BotTest):
+    def test_size(self):
+        self.assertEqual(bot.size(512), "512 B")
+        self.assertEqual(bot.size(1.5 * 1024**3), "1.5 GB")
+        self.assertEqual(bot.size(2 * 1024**4), "2.00 TB")
+
+    def test_duration(self):
+        self.assertEqual(bot.duration(30), "under 1m")
+        self.assertEqual(bot.duration(3660), "1h 1m")
+        self.assertEqual(bot.duration(90000), "1d 1h")
+
+    def test_episodes(self):
+        self.assertEqual(bot.episode_label([show_record(2), show_record(1)]), "S01 E01, E02")
+        self.assertEqual(bot.episode_label([show_record(n) for n in range(1, 10)]), "S01 (9 episodes)")
+        self.assertEqual(bot.number_ranges([7, 1, 2, 3]), "E01–E03, E07")
+
+    def test_notice_escapes_html_and_skips_empty_details(self):
+        text = bot.notice("NEW", "<Title>", "A&B", 0, [("Quality", None), ("Size", "1 GB")])
+        self.assertIn("&lt;Title&gt;", text)
+        self.assertIn("A&amp;B", text)
+        self.assertNotIn("Quality", text)
+
+
+class AccessTest(BotTest):
+    def test_unknown_chat_is_ignored(self):
+        self.command("/status", chat=99)
+        self.assertEqual(self.fake.messages, [])
+
+    def test_setup_only_reveals_the_chat_id(self):
+        self.patch(CHAT_IDS=set())
+        self.command("/status", chat=99)
+        self.assertEqual(self.fake.messages, [])
+        self.command("/start", chat=99)
+        self.assertIn("99", self.last()["text"])
+
+    def test_guests_cannot_change_anything(self):
+        self.fake.torrents, self.fake.requests = [torrent()], [seerr_request(status=1)]
+        self.fake.movies = [{"id": 5, "sizeOnDisk": 1, **MOVIE}]
+        now = int(time.time())
+        for data in (
+            "approve:11", "decline:11", "retry:11", "scan", "subtitles:movies:5", "request:movie:100",
+            f"stop:{HASH}", f"start:{HASH}", f"cancel:{HASH}", f"drop:{HASH}:{now}", f"swap:{HASH}:{now}",
+            "limit:2", "delete:movie:100", f"erase:movie:100:{now}",
+        ):  # fmt: skip
+            with self.subTest(data):
+                self.assertIn("permission", self.press(data, GUEST))
+        self.assertEqual(self.fake.calls, [])
+
+    def test_broken_service_is_reported(self):
+        self.fake.broken.add(("qBittorrent", "GET"))
+        self.command("/downloading")
+        self.assertIn("Could not get data", self.last()["text"])
+
+
+class RequestTest(BotTest):
+    def test_search_and_request(self):
+        self.command("/search example")
+        self.assertIn("Example &lt;Movie&gt;", self.last()["text"])
+        self.press(self.button("1"))
+        self.press(self.button("Request this movie"))
+        self.assertEqual(self.fake.calls[0][:4], ("Seerr", "POST", "/api/v1/request", {"mediaType": "movie", "mediaId": 100}))
+
+    def test_movie_is_not_requested_twice(self):
+        # It is in Radarr, so the card still has a Delete button.
+        self.fake.media["movie", "100"] = {"id": 3, "status": 3}
+        self.fake.movies = [{"id": 5, **MOVIE}]
+        self.assertEqual(self.press("request:movie:100"), "Already requested.")
+        self.assertEqual(self.fake.calls, [])
+
+    def test_only_open_seasons_are_requested(self):
+        self.fake.media["tv", "200"] = {"id": 3, "status": 4, "seasons": [{"seasonNumber": 1, "status": 5}]}
+        self.press("request:tv:200:all")
+        self.assertEqual(self.fake.calls[0][3]["seasons"], [2])
+
+    def test_approve(self):
+        self.fake.requests = [seerr_request(status=1)]
+        self.press("approve:11")
+        self.assertEqual(self.fake.changes(), [("POST", "/api/v1/request/11/approve")])
+        self.fake.requests[0]["status"] = 2
+        self.assertIn("already handled", self.press("approve:11"))
+        self.assertEqual(len(self.fake.calls), 1)
+
+
+class SearchProblemTest(BotTest):
+    def problem(self, request=None, queued=()):
+        return bot.search_problem(request or seerr_request(), queued)
+
+    def movie(self, **changes):
+        self.fake.movies = [{"id": 5, "hasFile": False, "isAvailable": True, "monitored": True, **MOVIE, **changes}]
+
+    def show(self, **stats):
+        self.fake.series = [{"id": 6, "seasons": [{"seasonNumber": 1, "statistics": stats}], **SERIES}]
+        return seerr_request(type="tv", media={"tmdbId": 200, "status": 3}, seasons=[{"seasonNumber": 1}])
+
+    def test_movie(self):
+        self.assertEqual(self.problem()["kind"], "unsent")
+        self.movie()
+        self.assertEqual(self.problem()["kind"], "missing")
+        self.assertIsNone(self.problem(queued=[bot.describe([movie_record()])]))
+        self.movie(hasFile=True)
+        self.assertIsNone(self.problem())
+        self.movie(isAvailable=False, digitalRelease="2999-01-01T00:00:00Z")
+        self.assertIn("01 Jan 2999", self.problem()["text"])
+
+    def test_season(self):
+        self.assertEqual(self.problem(self.show(episodeCount=10, episodeFileCount=0))["kind"], "missing")
+        self.assertIsNone(self.problem(self.show(episodeCount=10, episodeFileCount=3)))
+        self.fake.episodes = [{"id": 61, "seasonNumber": 1, "monitored": True, "airDateUtc": "2999-01-01T00:00:00Z"}]
+        self.assertEqual(self.problem(self.show(episodeCount=0))["kind"], "unreleased")
+
+    def test_search_again_after_cancelling(self):
+        self.movie(monitored=False)
+        self.fake.requests = [seerr_request()]
+        self.command("/requests")
+        self.assertIn("Cancelled, not searching", self.last()["text"])
+        self.press(self.button("Search again"))
+        self.assertEqual(self.fake.changes(), [("PUT", "/api/v3/movie/editor"), ("POST", "/api/v3/command")])
+        self.assertEqual(self.fake.calls[0][3], {"movieIds": [5], "monitored": True})
+
+    def test_search_again_for_a_cancelled_season(self):
+        self.fake.requests = [self.show(episodeCount=0)]
+        self.fake.episodes = [{"id": 61, "seasonNumber": 1, "monitored": False, "airDateUtc": "2010-01-01T00:00:00Z"}]
+        self.press("retry:11")
+        self.assertEqual(self.fake.calls[0][3], {"episodeIds": [61], "monitored": True})
+        self.assertEqual(self.fake.calls[1][3]["name"], "SeasonSearch")
+
+    def test_fresh_request_is_still_searching(self):
+        self.movie()
+        self.fake.requests = [seerr_request(createdAt=bot.local().isoformat())]
+        self.command("/requests")
+        self.assertIn("Searching for a download", self.last()["text"])
+
+
+class DownloadTest(BotTest):
+    def setUp(self):
+        super().setUp()
+        self.fake.torrents = [torrent()]
+
+    def test_pause_and_resume(self):
+        self.command("/downloading")
+        self.press(self.button("Pause 1"))
+        self.assertIn("paused", self.last()["text"])
+        self.press(self.button("Resume 1"))
+        self.assertEqual(
+            self.fake.changes(), [("POST", "/api/v2/torrents/stop"), ("POST", "/api/v2/torrents/start")]
+        )
+
+    def test_speed_limit(self):
+        self.command("/downloading")
+        self.press(self.button("5 MB/s"))
+        self.assertEqual(self.fake.limit, 5 * 1024**2)
+        self.assertIn("Speed limit: 5 MB/s", self.last()["text"])
+        self.press(self.button("No limit"))
+        self.assertEqual(self.fake.limit, 0)
+
+    def test_asking_to_cancel_changes_nothing(self):
+        self.press(f"cancel:{HASH}")
+        self.assertIn("Cancel this download?", self.last()["text"])
+        self.assertEqual(self.fake.calls, [])
+
+    def test_cancel_stops_searching(self):
+        self.fake.queue["Sonarr"] = [show_record(1), show_record(2)]
+        self.press(f"cancel:{HASH}")
+        self.press(self.button("Cancel the download"))
+        (_, _, path, body, _), (_, method, queue, removed, params) = self.fake.calls
+        self.assertEqual((path, body), ("/api/v3/episode/monitor", {"episodeIds": [61, 62], "monitored": False}))
+        self.assertEqual((method, queue, removed), ("DELETE", "/api/v3/queue/bulk", {"ids": [1, 2]}))
+        self.assertEqual(params, {"removeFromClient": "true", "blocklist": "false", "skipRedownload": "true"})
+
+    def test_try_another_release(self):
+        self.fake.queue["Radarr"] = [movie_record()]
+        self.press(f"cancel:{HASH}")
+        self.press(self.button("Try another release"))
+        self.assertEqual(self.fake.changes(), [("DELETE", "/api/v3/queue/bulk")])
+        self.assertEqual(
+            self.fake.calls[0][4], {"removeFromClient": "true", "blocklist": "true", "skipRedownload": "false"}
+        )
+
+    def test_unknown_torrent_is_deleted_in_qbittorrent(self):
+        self.press(f"cancel:{HASH}")
+        self.assertNotIn("Try another", str(self.last()))
+        self.press(self.button("Cancel the download"))
+        self.assertEqual(self.fake.calls[0][3], {"hashes": HASH, "deleteFiles": "true"})
+
+    def test_cancel_needs_radarr_and_sonarr(self):
+        # Without them it is unknown who owns the torrent, so nothing may be deleted.
+        self.fake.broken.add(("Sonarr", "GET"))
+        self.assertIn("Could not do that", self.press(f"drop:{HASH}:{int(time.time())}"))
+        self.assertEqual(self.fake.calls, [])
+
+    def test_confirmation_expires(self):
+        self.press(f"drop:{HASH}:{int(time.time()) - bot.CONFIRM_WAIT - 5}")
+        self.assertIn("expired", self.last()["text"])
+        self.assertEqual(self.fake.calls, [])
+
+    def test_finished_download_is_not_cancelled(self):
+        self.fake.torrents = [torrent(progress=1)]
+        self.assertIn("finished", self.press(f"drop:{HASH}:{int(time.time())}"))
+        self.assertEqual(self.fake.calls, [])
+
+
+class DeleteTest(BotTest):
+    def setUp(self):
+        super().setUp()
+        self.fake.movies = [{"id": 5, "sizeOnDisk": 2 * 1024**3, **MOVIE}]
+        self.fake.media["movie", "100"] = {"id": 3, "status": 5}
+        self.fake.history["Radarr"] = [movie_record(eventType="grabbed", date="2020-01-01T00:00:00Z")]
+        self.fake.torrents = [torrent(progress=1), torrent(hash="b" * 40, name="Something else")]
+
+    def confirm(self):
+        self.press("delete:movie:100")
+        return self.button("Yes, delete")
+
+    def test_asks_first(self):
+        self.confirm()
+        self.assertIn("2.0 GB", self.last()["text"])
+        self.assertIn("1 torrent ", self.last()["text"])
+        self.assertEqual(self.fake.calls, [])
+
+    def test_deletes_everywhere_and_tells_the_other_chats(self):
+        self.press(self.confirm())
+        radarr, qbittorrent, seerr, jellyfin = self.fake.calls
+        self.assertEqual(radarr[1:3], ("DELETE", "/api/v3/movie/5"))
+        self.assertEqual(radarr[4], {"deleteFiles": "true"})
+        self.assertEqual(qbittorrent[3], {"hashes": HASH, "deleteFiles": "true"})
+        self.assertEqual(seerr[1:3], ("DELETE", "/api/v1/media/3"))
+        self.assertEqual(jellyfin[1:3], ("POST", "/Library/Refresh"))
+        chats = [body["chat_id"] for _, body in self.fake.messages if "TITLE DELETED" in body["text"]]
+        self.assertEqual([str(chat) for chat in chats], ["1", "2"])
+
+    def test_second_press_does_nothing(self):
+        yes = self.confirm()
+        self.press(yes)
+        done = len(self.fake.calls)
+        self.assertIn("already deleted", self.press(yes))
+        self.assertEqual(len(self.fake.calls), done)
+
+    def test_confirmation_expires(self):
+        self.press(f"erase:movie:100:{int(time.time()) - bot.CONFIRM_WAIT - 5}")
+        self.assertEqual(self.fake.calls, [])
+
+    def test_torrents_stay_when_radarr_refuses(self):
+        yes = self.confirm()
+        self.fake.broken.add(("Radarr", "DELETE"))
+        self.assertIn("Could not do that", self.press(yes))
+        self.assertEqual(self.fake.calls, [])
+
+    def test_partial_failure_is_reported(self):
+        yes = self.confirm()
+        self.fake.broken.add(("qBittorrent", "POST"))
+        self.press(yes)
+        self.assertIn("the space is not free yet", self.last()["text"])
+        self.assertIn(("DELETE", "/api/v1/media/3"), self.fake.changes("Seerr"))
+
+    def test_jellyfin_entry_is_removed_only_without_files(self):
+        # Jellyfin deletes the files of what it removes.
+        folder = os.path.join(self.folder.name, "movies", "Example Movie")
+        item = {"Id": "j1", "Type": "Movie", "Name": "Example Movie", "ProviderIds": {"Tmdb": "100"}}
+        self.fake.jellyfin = [item | {"Path": "/data/movies/Example Movie"}]
+        os.makedirs(folder)
+        bot.forget_in_jellyfin("movie", "100", "Example Movie (2020)")
+        self.assertEqual(self.fake.changes(), [("POST", "/Library/Refresh")])
+        os.rmdir(folder)
+        bot.forget_in_jellyfin("movie", "100", "Example Movie (2020)")
+        self.assertIn(("DELETE", "/Items/j1"), self.fake.changes())
+
+    def test_largest_first(self):
+        self.fake.series = [{"id": 6, "statistics": {"sizeOnDisk": 5 * 1024**3}, **SERIES}]
+        text, buttons = bot.largest()
+        self.assertLess(text.index("Example Show"), text.index("Example Movie"))
+        self.assertEqual(buttons, [[("1", "pick:tv:200"), ("2", "pick:movie:100")]])
+
+
+class MonitorTest(BotTest):
+    def setUp(self):
+        super().setUp()
+        self.monitor = bot.Monitor()
+        self.monitor.poll()
+        self.monitor.state["outbox"].clear()
+
+    def sent(self):
+        """Poll once and return the messages for one chat."""
+        self.monitor.poll()
+        texts = [text for chat, text, *_ in self.monitor.state["outbox"] if chat == "1"]
+        self.monitor.state["outbox"].clear()
+        return texts
+
+    def test_quiet_when_nothing_changes(self):
+        self.assertEqual(self.sent(), [])
+
+    def test_new_request(self):
+        self.fake.requests = [seerr_request(status=1)]
+        self.assertIn("NEW REQUEST", self.sent()[0])
+        self.assertEqual(self.sent(), [])
+
+    def test_download_lifecycle(self):
+        self.fake.queue["Radarr"] = [movie_record()]
+        self.fake.torrents = [torrent()]
+        self.assertIn("DOWNLOAD STARTED", self.sent()[0])
+        self.fake.torrents = [torrent(progress=1, state="uploading", completion_on=2000)]
+        self.assertIn("DOWNLOAD FINISHED", self.sent()[0])
+        self.assertEqual(self.sent(), [])
+
+    def test_import_is_announced_once_jellyfin_lists_it(self):
+        self.patch(GROUP_QUIET=0)
+        self.fake.history["Radarr"] = [
+            movie_record(eventType="downloadFolderImported", date="2020-01-01T00:00:00Z", sourceTitle="x")
+        ]
+        self.assertEqual(self.sent(), [])
+        self.assertIn(("POST", "/Library/Refresh"), self.fake.changes("Jellyfin"))
+        self.fake.jellyfin = [{"Id": "j1", "Type": "Movie", "Name": "Example Movie", "ProviderIds": {"Tmdb": "100"}}]
+        self.assertIn("READY TO WATCH", self.sent()[0])
+
+    def test_failed_download(self):
+        self.patch(GROUP_QUIET=0)
+        failed = {"eventType": "downloadFailed", "date": "2020-01-01T00:00:00Z", "sourceTitle": "x"}
+        self.fake.history["Radarr"] = [movie_record(**failed, data={"message": "No space"})]
+        self.assertIn("No space", self.sent()[0])
+        # "Try another release" has its own message.
+        self.fake.history["Radarr"] = [movie_record(**failed | {"id": 8}, data={"message": bot.MARKED_FAILED})]
+        self.assertEqual(self.sent(), [])
+
+    def test_no_download_found(self):
+        self.patch(SEARCH_WAIT=0)
+        self.fake.movies = [{"id": 5, "hasFile": False, "isAvailable": True, "monitored": True, **MOVIE}]
+        self.fake.requests = [seerr_request()]
+        self.monitor.state["last_request"] = 11
+        self.monitor.next_search_check = 0
+        self.assertIn("NO DOWNLOAD FOUND", self.sent()[0])
+
+    def test_cancelled_download_is_not_reported_as_missing(self):
+        self.patch(SEARCH_WAIT=0)
+        self.fake.movies = [{"id": 5, "hasFile": False, "isAvailable": True, "monitored": False, **MOVIE}]
+        self.fake.requests = [seerr_request()]
+        self.monitor.state["last_request"] = 11
+        self.monitor.next_search_check = 0
+        self.assertEqual(self.sent(), [])
+
+    def test_service_down_and_recovered(self):
+        up = dict.fromkeys(bot.SERVICES, True)
+        self.patch(check_services=lambda: up)
+        up["Radarr"] = False
+        self.assertEqual(self.sent(), [])
+        self.monitor.state["alerts"]["service:Radarr"]["since"] -= 100
+        self.assertIn("SERVICE DOWN", self.sent()[0])
+        up["Radarr"] = True
+        self.assertIn("SERVICE RECOVERED", self.sent()[0])
+
+    def test_server_started(self):
+        self.patch(boot_id=lambda: "boot-2")
+        self.assertIn("SERVER STARTED", self.sent()[0])
+        self.assertEqual(self.sent(), [])
+
+    def watch(self, number, **changes):
+        item = {
+            "Id": f"e{number}", "Type": "Episode", "Name": f"Part {number}", "SeriesId": "s1",
+            "SeriesName": "Example Show", "ParentIndexNumber": 1, "IndexNumber": number, "RunTimeTicks": 100,
+        }  # fmt: skip
+        session = {"UserId": "u1", "UserName": "Alex", "DeviceName": "TV", "NowPlayingItem": item}
+        self.fake.sessions = [session | changes]
+
+    def test_started_watching(self):
+        self.watch(1, PlayState={"PositionTicks": 40})
+        (text,) = self.sent()
+        for part in ("STARTED WATCHING", "Example Show", "S01E01 – Part 1", "Alex", "TV", "40%"):
+            self.assertIn(part, text)
+        self.assertEqual(self.sent(), [])
+        self.watch(2)
+        self.assertEqual(self.sent(), [], "the next episode is not announced")
+        self.watch(2, UserId="u2", UserName="Sam")
+        self.assertIn("Sam", self.sent()[0])
+
+    def test_watching_again_later(self):
+        self.watch(1)
+        self.sent()
+        self.fake.sessions = []
+        self.monitor.state["watching"]["u1:s1"] -= bot.WATCH_GAP + 5
+        self.sent()
+        self.watch(2)
+        self.assertEqual(len(self.sent()), 1)
+
+    def test_browsing_and_music_are_not_watching(self):
+        self.fake.sessions = [
+            {"UserId": "u1"},
+            {"UserId": "u1", "NowPlayingItem": {"Id": "a1", "Type": "Audio", "Name": "Song"}},
+        ]
+        self.assertEqual(self.sent(), [])
+
+    def test_low_disk(self):
+        self.patch(LOW_DISK_GB=10**9)
+        self.monitor.poll()
+        _, text, buttons, _ = self.monitor.state["outbox"][0]
+        self.assertIn("DISK ALMOST FULL", text)
+        self.assertEqual(buttons, [[bot.LARGEST_BUTTON]])
+
+    def test_unsent_messages_survive_a_restart(self):
+        self.monitor.notify("hello")
+        self.monitor.save()
+        with mock.patch.object(bot, "telegram", side_effect=OSError("offline")):
+            with self.assertRaises(OSError):
+                bot.Monitor().flush()
+        restarted = bot.Monitor()
+        restarted.flush()
+        self.assertEqual([body["text"] for _, body in self.fake.messages], ["hello", "hello"])
+        with open(bot.STATE_FILE) as file:
+            self.assertEqual(json.load(file)["outbox"], [])
+
+    def test_refused_message_does_not_block_the_rest(self):
+        refused = urllib.error.HTTPError("", 403, "blocked", None, None)
+        self.addCleanup(refused.close)
+        self.monitor.notify("hello")
+        with mock.patch.object(bot, "telegram", side_effect=[refused, None]) as telegram:
+            self.monitor.flush()
+        self.assertEqual(telegram.call_count, 2)
+
+
+class HeartbeatTest(BotTest):
+    def test_off_without_an_address(self):
+        bot.Monitor().heartbeat()
+        bot.fetch.assert_not_called()
+
+    def test_pings_once_a_minute(self):
+        self.patch(HEALTHCHECK_URL="https://example.com/secret", fetch=mock.Mock())
+        monitor = bot.Monitor()
+        monitor.heartbeat()
+        monitor.heartbeat()
+        bot.fetch.assert_called_once()
+        monitor.next_heartbeat = 0
+        monitor.heartbeat()
+        self.assertEqual(bot.fetch.call_count, 2)
+
+    def test_failure_is_logged_without_the_address(self):
+        log = mock.Mock()
+        self.patch(HEALTHCHECK_URL="secret", fetch=mock.Mock(side_effect=ValueError("bad url: secret")), log=log)
+        bot.Monitor().heartbeat()
+        self.assertNotIn("secret", str(log.call_args))
+
+
+if __name__ == "__main__":
+    unittest.main()

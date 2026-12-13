@@ -48,6 +48,44 @@ To run the other services, set `COMPOSE_PROFILES=downloads` in `.env` and run `d
 
 Containers reach each other by service name, not `localhost`.
 
+## Setup scripts
+
+Two optional scripts do part of the setup above. Add the API keys to `.env` first (see [Dashboard](#dashboard)), make sure the apps are running, then run the commands in PowerShell from the `media-stack` folder. Add `-WhatIf` to the end of a command to preview it without saving anything.
+
+### Add indexers to Prowlarr
+
+Needs `PROWLARR_KEY`. It tests each indexer, adds the ones that pass and skips any you already have.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\add-prowlarr-indexers.ps1
+```
+
+To choose the indexers yourself:
+
+```powershell
+powershell -ExecutionPolicy Bypass -Command "& .\scripts\add-prowlarr-indexers.ps1 -IndexerNames 'YTS','Internet Archive'"
+```
+
+Add `-SkipTest` to add indexers without testing them.
+
+### Configure Bazarr
+
+Needs `BAZARR_KEY`, `RADARR_KEY` and `SONARR_KEY`. It connects Radarr and Sonarr, adds subtitle providers, and creates a language profile named *Auto subtitles* that becomes the default for new titles.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\setup-bazarr.ps1
+```
+
+The default is Vietnamese, with English as a fallback. To choose other languages, list them with the most wanted first:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\setup-bazarr.ps1 -Languages vi,en
+```
+
+Free providers need no account. To use OpenSubtitles.com, SubDL or SubSource as well, fill in their lines in `.env` before running the script.
+
+Running it again resets the *Auto subtitles* profile and makes it the default again. Your other profiles are kept.
+
 ## Dashboard
 
 The tiles at `http://localhost:3000` need an API key from each app. Add them to `.env`, then run `docker compose up -d`.

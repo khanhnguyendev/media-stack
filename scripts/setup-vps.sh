@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Sets up media-stack on an Ubuntu or Debian server (such as a VPS) in one step:
-# installs Docker, creates the media folders and .env, optionally adds HTTPS, and starts the stack.
+# installs Docker, creates the media folders and .env, optionally adds HTTPS, starts the stack,
+# then connects the apps to each other (scripts/configure-apps.py), adds Prowlarr indexers
+# and sets up Bazarr's subtitles. Every app gets the login ADMIN_USERNAME / ADMIN_PASSWORD from .env.
 #
 # Safe to run again: an existing .env is kept, and only the options you pass change it.
 #
@@ -20,6 +22,8 @@ Usage: sudo ./scripts/setup-vps.sh [options]
                             (default for a new .env: downloads)
   --domain NAME             Serve Jellyfin over HTTPS at this domain. Its DNS must point to this server.
   --requests-domain NAME    Serve Seerr over HTTPS at this domain as well (needs --domain).
+  --languages LIST          Subtitle languages for Bazarr, most wanted first (default: vi,en)
+  --skip-apps               Start the containers but don't configure the apps.
   --no-start                Prepare everything but don't start the containers.
   -h, --help                Show this help.
 EOF
@@ -33,10 +37,11 @@ STACK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ENV_FILE="$STACK_DIR/.env"
 CADDYFILE="$STACK_DIR/caddy/Caddyfile"
 
-OPT_MEDIA="" OPT_IP="" OPT_TZ="" OPT_PROFILES="" OPT_DOMAIN="" OPT_REQUESTS_DOMAIN="" NO_START=0
+OPT_MEDIA="" OPT_IP="" OPT_TZ="" OPT_PROFILES="" OPT_DOMAIN="" OPT_REQUESTS_DOMAIN="" OPT_LANGUAGES="vi,en"
+NO_START=0 SKIP_APPS=0
 while [ $# -gt 0 ]; do
     case "$1" in
-        --media|--ip|--tz|--profiles|--domain|--requests-domain)
+        --media|--ip|--tz|--profiles|--domain|--requests-domain|--languages)
             [ $# -ge 2 ] || die "$1 needs a value."
             case "$1" in
                 --media) OPT_MEDIA="$2" ;;
@@ -45,9 +50,11 @@ while [ $# -gt 0 ]; do
                 --profiles) OPT_PROFILES="$2" ;;
                 --domain) OPT_DOMAIN="$2" ;;
                 --requests-domain) OPT_REQUESTS_DOMAIN="$2" ;;
+                --languages) OPT_LANGUAGES="$2" ;;
             esac
             shift 2 ;;
         --no-start) NO_START=1; shift ;;
+        --skip-apps) SKIP_APPS=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) usage >&2; die "Unknown option: $1" ;;
     esac
@@ -73,6 +80,11 @@ if ! command -v docker >/dev/null 2>&1 || ! docker compose version >/dev/null 2>
     curl -fsSL https://get.docker.com | sh
 fi
 systemctl enable --now docker >/dev/null 2>&1 || true
+if ! command -v python3 >/dev/null 2>&1; then
+    info "Installing Python"
+    apt-get update -qq
+    apt-get install -y -qq python3 >/dev/null
+fi
 info "Using $(docker --version) and Compose $(docker compose version --short)"
 
 # Let the user who ran sudo use docker without sudo, after they sign in again.
@@ -211,11 +223,40 @@ docker compose pull --quiet
 docker compose up -d --remove-orphans
 docker compose ps
 
+# --- Configure the apps ------------------------------------------------------
+APPS_OK=1
+if [ "$SKIP_APPS" -eq 0 ]; then
+    info "Configuring the apps. The first run waits for each app to start, which takes a few minutes."
+    python3 "$STACK_DIR/scripts/configure-apps.py" || APPS_OK=0
+
+    if has_profile downloads && [ -n "$(get_env PROWLARR_KEY)" ] && [ -n "$(get_env BAZARR_KEY)" ]; then
+        # The Prowlarr and Bazarr scripts are PowerShell, so run them in PowerShell's container.
+        pwsh() { docker run --rm --network host -v "$STACK_DIR:/stack:ro" mcr.microsoft.com/powershell pwsh -NoProfile -File "$@"; }
+        info "Adding indexers to Prowlarr"
+        pwsh /stack/scripts/add-prowlarr-indexers.ps1 -BaseUrl http://127.0.0.1:9696 || { APPS_OK=0; warn "Adding Prowlarr indexers failed."; }
+        info "Setting up subtitles in Bazarr ($OPT_LANGUAGES)"
+        pwsh /stack/scripts/setup-bazarr.ps1 -BaseUrl http://127.0.0.1:6767 -Languages "$OPT_LANGUAGES" || { APPS_OK=0; warn "Setting up Bazarr failed."; }
+
+        # A new login only takes effect after a restart.
+        docker restart radarr sonarr prowlarr >/dev/null
+    fi
+
+    # Give the dashboard and the Telegram bot the API keys that were just saved to .env.
+    docker compose up -d
+fi
+
 # --- Next steps --------------------------------------------------------------
 IP="$(get_env LAN_IP)"
 SSH_USER="${SUDO_USER:-root}"
 echo
-info "Done. Finish the setup straight away: until you do, anyone who finds these pages can claim them."
+if [ "$SKIP_APPS" -eq 1 ]; then
+    info "Started. Set up each app by hand as in docs/setup-guide.html."
+elif [ "$APPS_OK" -eq 1 ]; then
+    info "Done. Every app is set up and connected."
+else
+    warn "Some apps aren't fully set up. Read the messages above, then run this script again."
+fi
+echo "  Sign in to every app with ADMIN_USERNAME and ADMIN_PASSWORD from $ENV_FILE"
 echo "  Jellyfin: http://$IP:8096"
 [ -z "$OPT_DOMAIN" ] || echo "            https://$OPT_DOMAIN"
 if has_profile downloads; then
@@ -225,17 +266,8 @@ if has_profile downloads; then
     echo "The admin pages only listen on the server itself. To open them, run this on your own computer,"
     echo "keep it running, and use the localhost addresses from the setup guide:"
     echo "  ssh -N -L 3000:localhost:3000 -L 7878:localhost:7878 -L 8989:localhost:8989 -L 9696:localhost:9696 -L 6767:localhost:6767 -L 5080:localhost:5080 $SSH_USER@$IP"
-
-    password=""
-    [ "$NEW_ENV" -eq 1 ] && for _ in $(seq 1 15); do
-        password="$(docker logs qbittorrent 2>&1 | grep -i "temporary password" | tail -n 1 | sed -E 's/.*: *//')"
-        [ -z "$password" ] || break
-        sleep 2
-    done
+fi
+if has_profile telegram && { [ -z "$(get_env TELEGRAM_TOKEN)" ] || [ -z "$(get_env TELEGRAM_CHAT_ID)" ]; }; then
     echo
-    if [ -n "$password" ]; then
-        echo "qBittorrent: sign in as admin with the temporary password $password and change it."
-    else
-        echo "qBittorrent: get the temporary password with 'sudo docker logs qbittorrent'."
-    fi
+    echo "Telegram: put TELEGRAM_TOKEN and TELEGRAM_CHAT_ID in .env (see the setup guide), then run 'sudo docker compose up -d'."
 fi

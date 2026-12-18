@@ -39,7 +39,15 @@ To run the other services, set `COMPOSE_PROFILES=downloads` in `.env` and run `d
 
 ## Run on an Ubuntu VPS
 
-`scripts/setup-vps.sh` installs Docker, creates `/srv/media` with its folders, writes `.env` with the server's public IP and time zone, and starts Jellyfin and the download tools. It works on Ubuntu and Debian.
+`scripts/setup-vps.sh` does the whole setup on an Ubuntu or Debian server. It installs Docker, creates `/srv/media`, writes `.env` with the server's public IP and time zone, and starts the stack. Then it sets up and connects every app, which the sections below describe doing by hand:
+
+- Jellyfin: admin account, *Movies* and *Shows* libraries, API key
+- qBittorrent: login, save path `/downloads/torrents`, API key
+- Radarr and Sonarr: login, root folder, qBittorrent
+- Prowlarr: login, Radarr and Sonarr, public indexers
+- Seerr: Jellyfin sign-in, libraries, Radarr and Sonarr
+- Bazarr: Radarr and Sonarr, subtitle languages and free providers
+- All API keys in `.env`, so the dashboard and the Telegram bot work
 
 ```bash
 sudo apt-get install -y git
@@ -47,28 +55,26 @@ git clone <your-repo-url> media-stack && cd media-stack
 sudo ./scripts/setup-vps.sh
 ```
 
-Then follow [Connect the download tools](#connect-the-download-tools) as usual. Jellyfin and Seerr are public on the server's IP, so create their admin accounts straight away. The admin pages stay on `127.0.0.1`; open them through an SSH tunnel from your own computer, then use the `localhost` addresses above:
+Every app gets the same login: `ADMIN_USERNAME` and `ADMIN_PASSWORD` in `.env`. If you don't set a password before the first run, the script generates one and saves it there. To choose your own, create `.env` from `.env.example` first and fill in those lines. Add subtitle provider accounts and the Telegram lines there too if you have them.
+
+The admin pages stay on `127.0.0.1`. Open them through an SSH tunnel from your own computer, then use the `localhost` addresses above:
 
 ```bash
 ssh -N -L 3000:localhost:3000 -L 7878:localhost:7878 -L 8989:localhost:8989 -L 9696:localhost:9696 -L 6767:localhost:6767 -L 5080:localhost:5080 <user>@<server-ip>
 ```
 
-Options, which you can also pass on a later run to change `.env`:
+Options, which you can also pass on a later run:
 
 | Option | Effect |
 |---|---|
 | `--profiles downloads,telegram` | Also run the Telegram bot. The default is `downloads`. |
 | `--domain watch.example.com` | Serve Jellyfin over HTTPS with Caddy. Point the domain's DNS at the server first. |
 | `--requests-domain requests.example.com` | Serve Seerr over HTTPS as well. |
+| `--languages vi,en` | Subtitle languages, most wanted first. This is the default. |
 | `--media /mnt/data/media`, `--tz Asia/Ho_Chi_Minh`, `--ip <address>` | Override the defaults. |
+| `--skip-apps` | Start the containers without setting up the apps. |
 
-Running the script again keeps your `.env` and only changes what you pass. Many VPS providers forbid torrents, so check their terms before turning on qBittorrent.
-
-To run the PowerShell setup scripts on the server, use PowerShell's container:
-
-```bash
-sudo docker run --rm --network host -v "$PWD:/stack:ro" mcr.microsoft.com/powershell pwsh -File /stack/scripts/setup-bazarr.ps1
-```
+Running it again is safe: it keeps `.env`, adds only what is missing, and resets each app's login to the one in `.env`. It also resets Bazarr's *Auto subtitles* profile. To redo only the app setup, run `sudo python3 scripts/configure-apps.py`. Many VPS providers forbid torrents, so check their terms first.
 
 ## Connect the download tools
 

@@ -72,7 +72,7 @@ figcaption{font-size:14px;color:var(--mut);margin-top:8px}
 <div class="note warn"><b>There is no VPN.</b> While a torrent is active, everyone sharing it can see your home IP address. Only download content you have the right to download.</div>
 
 <h2 id="prepare">1. Prepare</h2>
-<p>Setting up on an Ubuntu or Debian server instead of a Windows PC? Run the script in <a href="#vps">Run on a Linux VPS</a>, which does steps 1 and 2 for you, then continue from step 3.</p>
+<p>Setting up on an Ubuntu or Debian server instead of a Windows PC? Run the script in <a href="#vps">Run on a Linux VPS</a>, which does steps 1 to 9 for you.</p>
 <ol>
 <li>Install <a href="https://www.docker.com/products/docker-desktop/">Docker Desktop</a> and open it. To have the apps come back after a reboot, turn on starting at sign-in in its settings.</li>
 <li>Create your media folders. This guide uses drive E:, so change the letter if yours is different.</li>
@@ -365,30 +365,45 @@ E:\media\tvshows\Show Name\Season 01\Show Name S01E01.mkv</code></pre></div>
 <p>Streaming away from home depends on your internet upload speed. If playback stutters, ask the viewer to choose a lower quality in Jellyfin's player.</p>
 
 <h2 id="vps">Run on a Linux VPS</h2>
-<p>On an Ubuntu or Debian server, one script installs Docker, creates <code>/srv/media</code> with its <code>movies</code>, <code>tvshows</code> and <code>torrents</code> folders, writes <code>.env</code> with the server's public IP and time zone, and starts Jellyfin and the download tools.</p>
+<p>On an Ubuntu or Debian server, one script does the whole guide for you. It installs Docker, creates <code>/srv/media</code> with its <code>movies</code>, <code>tvshows</code> and <code>torrents</code> folders, writes <code>.env</code> with the server's public IP and time zone, and starts the stack. It then does steps 3 to 9: the Jellyfin account and libraries, qBittorrent's login and save path, the logins, root folders and download client in Radarr and Sonarr, Prowlarr's apps and indexers, Seerr's setup, Bazarr's languages and providers, and every API key in <code>.env</code>.</p>
+<ol>
+<li>Install Git and download the stack:</li>
+</ol>
 <div class="cmd"><pre><code>sudo apt-get install -y git
-git clone &lt;your-repo-url&gt; media-stack &amp;&amp; cd media-stack
-sudo ./scripts/setup-vps.sh</code></pre></div>
-<p>Then continue from <a href="#jellyfin">step 3</a>. Use the server's IP instead of <code>localhost</code> for Jellyfin and Seerr.</p>
-<div class="note warn"><b>Jellyfin and Seerr are public on a VPS.</b> Anyone who finds the address can create the first admin account, so open both and finish their setup as soon as the script ends.</div>
+git clone &lt;your-repo-url&gt; media-stack &amp;&amp; cd media-stack</code></pre></div>
+<ol start="2">
+<li>Optional: to choose your own login and add accounts, create <code>.env</code> and fill in <code>ADMIN_USERNAME</code>, <code>ADMIN_PASSWORD</code>, <code>ADMIN_EMAIL</code>, any subtitle provider lines and the Telegram lines. If you skip this, the script makes <code>.env</code> and generates a password.</li>
+</ol>
+<div class="cmd"><pre><code>cp .env.example .env &amp;&amp; nano .env</code></pre></div>
+<ol start="3">
+<li>Run the script. The first run takes a few minutes while each app starts:</li>
+</ol>
+<div class="cmd"><pre><code>sudo ./scripts/setup-vps.sh</code></pre></div>
+<ol start="4">
+<li>Sign in to every app with <code>ADMIN_USERNAME</code> and <code>ADMIN_PASSWORD</code> from <code>.env</code>. Jellyfin is at <code>http://&lt;server-ip&gt;:8096</code> and Seerr at port <code>5055</code>.</li>
+<li>For the Telegram bot, follow <a href="#telegram">step 10</a> with <code>sudo</code> before each <code>docker</code> command, and run the script with <code>--profiles downloads,telegram</code>.</li>
+</ol>
+<p>If a step fails, the script names it and goes on with the rest. Fix the problem and run it again: it only adds what is missing. Running it again also resets each app's login to the one in <code>.env</code> and resets Bazarr's <i>Auto subtitles</i> profile. To redo only the app setup, run <code>sudo python3 scripts/configure-apps.py</code>.</p>
 <p>The admin pages (Homepage, Radarr, Sonarr, Prowlarr, Bazarr and qBittorrent) only listen on the server itself. To open them, run this on your own computer and keep it open. The <code>localhost</code> links in this guide then reach the server:</p>
 <div class="cmd"><pre><code>ssh -N -L 3000:localhost:3000 -L 7878:localhost:7878 -L 8989:localhost:8989 -L 9696:localhost:9696 -L 6767:localhost:6767 -L 5080:localhost:5080 &lt;user&gt;@&lt;server-ip&gt;</code></pre></div>
 <p>If your computer already uses one of these ports, for example because it runs the stack too, change the first number, such as <code>-L 17878:localhost:7878</code>, and open <code>localhost:17878</code>.</p>
 <h3>Script options</h3>
-<p>Pass these on the first run, or on a later run to change <code>.env</code>. Running the script again keeps your <code>.env</code> and changes only what you pass.</p>
+<p>Pass these on the first run, or on a later run to change <code>.env</code>.</p>
 <div class="tbl"><table>
 <tr><th>Option</th><th>Effect</th></tr>
 <tr><td><code>--profiles downloads,telegram</code></td><td>Also run the Telegram bot. The default is <code>downloads</code>.</td></tr>
 <tr><td><code>--domain watch.example.com</code></td><td>Serve Jellyfin over HTTPS through Caddy, which gets the certificate itself. Create a DNS <i>A</i> record pointing to the server first.</td></tr>
 <tr><td><code>--requests-domain requests.example.com</code></td><td>Serve Seerr over HTTPS as well.</td></tr>
+<tr><td><code>--languages vi,en</code></td><td>Subtitle languages for Bazarr, most wanted first. This is the default.</td></tr>
 <tr><td><code>--media</code>, <code>--tz</code>, <code>--ip</code></td><td>Use another media folder, time zone, or address in links.</td></tr>
+<tr><td><code>--skip-apps</code></td><td>Start the containers without setting up the apps, so you can follow the guide by hand.</td></tr>
 <tr><td><code>--no-start</code></td><td>Prepare everything without starting the containers.</td></tr>
 </table></div>
 <p>To turn HTTPS off again, delete the <code>caddy</code> folder, remove <code>https</code> from <code>COMPOSE_PROFILES</code> in <code>.env</code> and run <code>sudo docker compose up -d --remove-orphans</code>.</p>
-<h3>Run the setup scripts on Linux</h3>
-<p>The Prowlarr and Bazarr scripts are written in PowerShell. Run them through PowerShell's container from the <code>media-stack</code> folder, with any options added at the end:</p>
-<div class="cmd"><pre><code>sudo docker run --rm --network host -v "$PWD:/stack:ro" mcr.microsoft.com/powershell pwsh -File /stack/scripts/add-prowlarr-indexers.ps1
-sudo docker run --rm --network host -v "$PWD:/stack:ro" mcr.microsoft.com/powershell pwsh -File /stack/scripts/setup-bazarr.ps1</code></pre></div>
+<h3>Run the PowerShell scripts again</h3>
+<p>The Prowlarr and Bazarr scripts are written in PowerShell, so the setup script runs them in PowerShell's container. To run one yourself, for example with other indexers or languages, add its options at the end:</p>
+<div class="cmd"><pre><code>sudo docker run --rm --network host -v "$PWD:/stack:ro" mcr.microsoft.com/powershell pwsh -File /stack/scripts/add-prowlarr-indexers.ps1 -BaseUrl http://127.0.0.1:9696
+sudo docker run --rm --network host -v "$PWD:/stack:ro" mcr.microsoft.com/powershell pwsh -File /stack/scripts/setup-bazarr.ps1 -BaseUrl http://127.0.0.1:6767</code></pre></div>
 <div class="note warn"><b>Check your provider's terms.</b> Many VPS providers forbid torrents and suspend servers that use them. A VPS also has no home router to hide behind: its IP is visible to every peer.</div>
 <p>Unlike a home PC, a VPS is always on, so the Telegram bot's offline warnings matter less, but a <a href="#telegram">healthchecks.io</a> check still tells you if the server goes down.</p>
 

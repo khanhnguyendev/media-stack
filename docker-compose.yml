@@ -159,6 +159,21 @@ services:
     init: true
     restart: unless-stopped
 
+  # HTTPS for Jellyfin and Seerr on a server with a domain. scripts/setup-vps.sh writes caddy/Caddyfile.
+  caddy:
+    profiles: ["https"]
+    image: caddy:2.10
+    container_name: caddy
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    ports:
+      - 80:80
+      - 443:443
+      - 443:443/udp
+    restart: unless-stopped
+
 volumes:
   jellyfin-config:
   seerr-config:
@@ -168,3 +183,5 @@ volumes:
   bazarr-config:
   qbittorrent-config:
   telegram-bot-state:
+  caddy-data:
+  caddy-config:

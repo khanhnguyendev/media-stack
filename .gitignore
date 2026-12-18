@@ -1,5 +1,6 @@
 .env
 docker-compose.override.yml
+caddy/
 
 # Homepage generates extra files and logs next to its config
 homepage/*

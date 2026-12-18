@@ -37,6 +37,39 @@ You need [Docker Desktop](https://www.docker.com/products/docker-desktop/).
 
 To run the other services, set `COMPOSE_PROFILES=downloads` in `.env` and run `docker compose up -d` again.
 
+## Run on an Ubuntu VPS
+
+`scripts/setup-vps.sh` installs Docker, creates `/srv/media` with its folders, writes `.env` with the server's public IP and time zone, and starts Jellyfin and the download tools. It works on Ubuntu and Debian.
+
+```bash
+sudo apt-get install -y git
+git clone <your-repo-url> media-stack && cd media-stack
+sudo ./scripts/setup-vps.sh
+```
+
+Then follow [Connect the download tools](#connect-the-download-tools) as usual. Jellyfin and Seerr are public on the server's IP, so create their admin accounts straight away. The admin pages stay on `127.0.0.1`; open them through an SSH tunnel from your own computer, then use the `localhost` addresses above:
+
+```bash
+ssh -N -L 3000:localhost:3000 -L 7878:localhost:7878 -L 8989:localhost:8989 -L 9696:localhost:9696 -L 6767:localhost:6767 -L 5080:localhost:5080 <user>@<server-ip>
+```
+
+Options, which you can also pass on a later run to change `.env`:
+
+| Option | Effect |
+|---|---|
+| `--profiles downloads,telegram` | Also run the Telegram bot. The default is `downloads`. |
+| `--domain watch.example.com` | Serve Jellyfin over HTTPS with Caddy. Point the domain's DNS at the server first. |
+| `--requests-domain requests.example.com` | Serve Seerr over HTTPS as well. |
+| `--media /mnt/data/media`, `--tz Asia/Ho_Chi_Minh`, `--ip <address>` | Override the defaults. |
+
+Running the script again keeps your `.env` and only changes what you pass. Many VPS providers forbid torrents, so check their terms before turning on qBittorrent.
+
+To run the PowerShell setup scripts on the server, use PowerShell's container:
+
+```bash
+sudo docker run --rm --network host -v "$PWD:/stack:ro" mcr.microsoft.com/powershell pwsh -File /stack/scripts/setup-bazarr.ps1
+```
+
 ## Connect the download tools
 
 1. **qBittorrent:** get the temporary password with `docker logs qbittorrent`, sign in as `admin` and change it.

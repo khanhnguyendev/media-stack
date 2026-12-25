@@ -1,3 +1,7 @@
+- greeting:
+    text_size: xl
+    text: "{{HOMEPAGE_VAR_TITLE}}"
+
 - resources:
     cpu: true
     memory: true

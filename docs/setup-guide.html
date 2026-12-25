@@ -95,6 +95,18 @@ COMPOSE_PROFILES=downloads</code></pre></div>
 <div class="cmd"><pre><code>docker compose up -d
 docker compose ps</code></pre></div>
 <p>The first run takes a few minutes to download everything. Working services show the status <code>Up</code>.</p>
+<p>Then set up the apps in this order, because later steps need the logins and API keys from earlier ones. With Jellyfin only, stop after step 3.</p>
+<table>
+<tr><th>Step</th><th>Command to run</th></tr>
+<tr><td><a href="#jellyfin">3. Jellyfin</a></td><td>None</td></tr>
+<tr><td><a href="#qbittorrent">4. qBittorrent</a></td><td><code>docker logs qbittorrent</code> to get the temporary password</td></tr>
+<tr><td><a href="#arr">5. Radarr and Sonarr</a></td><td><code>docker restart radarr sonarr</code> after creating the logins</td></tr>
+<tr><td><a href="#prowlarr">6. Prowlarr</a></td><td><code>docker restart prowlarr</code>, then optionally the indexer script</td></tr>
+<tr><td><a href="#seerr">7. Seerr</a></td><td>None</td></tr>
+<tr><td><a href="#bazarr">8. Bazarr</a></td><td>Optionally the Bazarr script</td></tr>
+<tr><td><a href="#dashboard">9. Dashboard</a></td><td><code>docker compose up -d</code> to apply the API keys</td></tr>
+<tr><td><a href="#telegram">10. Telegram bot</a> (optional)</td><td><code>docker compose up -d</code> after each change to <code>.env</code></td></tr>
+</table>
 
 <h2 id="jellyfin">3. Jellyfin</h2>
 <ol>
@@ -386,6 +398,10 @@ git clone &lt;your-repo-url&gt; media-stack &amp;&amp; cd media-stack</code></pr
 <p>If a step fails, the script names it and goes on with the rest. Fix the problem and run it again: it only adds what is missing. Running it again also resets each app's login to the one in <code>.env</code> and resets Bazarr's <i>Auto subtitles</i> profile. To redo only the app setup, run <code>sudo python3 scripts/configure-apps.py</code>.</p>
 <p>The admin pages (Homepage, Radarr, Sonarr, Prowlarr, Bazarr and qBittorrent) only listen on the server itself. To open them, run this on your own computer and keep it open. The <code>localhost</code> links in this guide then reach the server:</p>
 <div class="cmd"><pre><code>ssh -N -L 3000:localhost:3000 -L 7878:localhost:7878 -L 8989:localhost:8989 -L 9696:localhost:9696 -L 6767:localhost:6767 -L 5080:localhost:5080 &lt;user&gt;@&lt;server-ip&gt;</code></pre></div>
+<p>On Windows you can use a script instead: put <code>VPS_SSH=&lt;user&gt;@&lt;server-ip&gt;</code> and <code>VPS_SSH_PORT</code> in the <code>.env</code> on your own computer, then double-click <code>scripts\tunnel.cmd</code>. It prints the addresses to open, and uses other port numbers where yours are busy. qBittorrent answers <i>Unauthorized</i> on a different port number, so when <code>5080</code> is busy the script keeps the number and serves it at <code>http://127.0.0.2:5080</code>. Homepage only answers on the ports listed in <code>HOMEPAGE_ALLOWED_HOSTS</code> in <code>docker-compose.yml</code>, which are <code>3000</code> and <code>13000</code>.</p>
+<p>If you run the stack both on your computer and on a server, tell them apart by the address: the usual port, such as <code>localhost:7878</code>, is your computer, and the changed one, such as <code>localhost:17878</code>, is the server. When the stack on your computer is stopped, the script gives the server the usual port instead, so go by what it prints.</p>
+<p>To name the server's dashboard, add a line such as <code>HOMEPAGE_TITLE=VPS</code> to its <code>.env</code> and run <code>sudo docker compose up -d</code>. The name shows at the top of Homepage and on the browser tab.</p>
+<p>If your server's SSH port is not <code>22</code>, add <code>-p &lt;port&gt;</code> after <code>ssh</code>. The command prints nothing once you are signed in; press <code>Ctrl+C</code> to close the tunnel.</p>
 <p>If your computer already uses one of these ports, for example because it runs the stack too, change the first number, such as <code>-L 17878:localhost:7878</code>, and open <code>localhost:17878</code>.</p>
 <h3>Script options</h3>
 <p>Pass these on the first run, or on a later run to change <code>.env</code>.</p>
@@ -404,21 +420,40 @@ git clone &lt;your-repo-url&gt; media-stack &amp;&amp; cd media-stack</code></pr
 <p>The Prowlarr and Bazarr scripts are written in PowerShell, so the setup script runs them in PowerShell's container. To run one yourself, for example with other indexers or languages, add its options at the end:</p>
 <div class="cmd"><pre><code>sudo docker run --rm --network host -v "$PWD:/stack:ro" mcr.microsoft.com/powershell pwsh -File /stack/scripts/add-prowlarr-indexers.ps1 -BaseUrl http://127.0.0.1:9696
 sudo docker run --rm --network host -v "$PWD:/stack:ro" mcr.microsoft.com/powershell pwsh -File /stack/scripts/setup-bazarr.ps1 -BaseUrl http://127.0.0.1:6767</code></pre></div>
-<div class="note warn"><b>Check your provider's terms.</b> Many VPS providers forbid torrents and suspend servers that use them. A VPS also has no home router to hide behind: its IP is visible to every peer.</div>
+<h3>Allow torrent traffic</h3>
+<div class="note warn"><b>Check your provider's terms.</b> Many VPS providers forbid torrents and suspend servers that use them. No firewall setting changes that, so choose a provider whose terms allow BitTorrent. A VPS also has no home router to hide behind: its IP is visible to every peer.</div>
+<p>qBittorrent accepts connections from peers on port <code>6881</code>, both TCP and UDP. The setup script opens it in <code>ufw</code> if <code>ufw</code> is active. If the server says <code>ufw: command not found</code>, it isn't installed and there is nothing to open there.Many providers also have their own firewall in the control panel (called a security group, security list or cloud firewall). If yours does, add these inbound rules there:</p>
+<div class="tbl"><table>
+<tr><th>Protocol</th><th>Port</th><th>Source</th></tr>
+<tr><td>TCP</td><td><code>6881</code></td><td><code>0.0.0.0/0</code> (anywhere)</td></tr>
+<tr><td>UDP</td><td><code>6881</code></td><td><code>0.0.0.0/0</code> (anywhere)</td></tr>
+</table></div>
+<p>Do not open port <code>5080</code>, the qBittorrent web page. Reach it through the SSH tunnel above.</p>
+<p>To test, run <code>nc -vz &lt;server-ip&gt; 6881</code> on your own computer (on Windows, <code>Test-NetConnection &lt;server-ip&gt; -Port 6881</code> in PowerShell) while the stack is running. This checks TCP only.</p>
 <p>Unlike a home PC, a VPS is always on, so the Telegram bot's offline warnings matter less, but a <a href="#telegram">healthchecks.io</a> check still tells you if the server goes down.</p>
 
 <h2 id="troubleshooting">Troubleshooting</h2>
+<h3>The Telegram bot sends nothing</h3>
+<p>If <code>docker compose logs telegram-bot</code> shows <code>dropped a message Telegram refused: HTTP Error 400</code>, Telegram could not deliver to a chat in <code>TELEGRAM_CHAT_ID</code>. Open the bot that <code>TELEGRAM_TOKEN</code> belongs to and press <b>Start</b> from each private chat, add it to each group, and check the IDs. A new bot token means doing this again. Dropped messages are not sent later.</p>
+<h3>Recreate the containers</h3>
+<p>If a container misbehaves or a change has not been picked up, run this in the stack's folder (with <code>sudo</code> on a server if you are not root):</p>
+<div class="cmd"><pre><code>docker compose up -d --force-recreate</code></pre></div>
+<p>To recreate only one app, add its name at the end, such as <code>qbittorrent</code>. Settings and media are kept, because they live in volumes and your media folder. Downloads pause until qBittorrent is back.</p>
 <h3>A phone or TV can't reach Jellyfin</h3>
 <ul>
 <li>Check that the device is on the same Wi-Fi and that <code>LAN_IP</code> is still correct.</li>
 <li>In Windows, set your Wi-Fi network to <b>Private</b>.</li>
-<li>If VMware is installed, its <b>VMnet8</b> adapter may use the same address range as your router. If you don't need it, turn it off in PowerShell as administrator. VMs using NAT can still get online, but your PC can't connect to them directly through this adapter.</li>
+<li>If Jellyfin opens on the PC itself but not on other devices, a virtual adapter such as VMware's <b>VMnet8</b> may use the same address range as your router. Windows then sends Jellyfin's replies into the virtual network instead of to your Wi-Fi. To check, run this in PowerShell with any address on your network. If it shows a VMware, VPN or other virtual adapter instead of Wi-Fi or Ethernet, that adapter is the problem.</li>
 </ul>
+<div class="cmd"><pre><code>Find-NetRoute -RemoteIPAddress 192.168.1.50 | Select-Object -Last 1 InterfaceAlias</code></pre></div>
+<p>To fix it, either give VMnet8 a different range in VMware's <b>Virtual Network Editor</b> (<i>Change Settings</i>, select VMnet8, set <i>Subnet IP</i> to, for example, <code>192.168.150.0</code>), or, if you don't need it, turn the adapter off in PowerShell as administrator. With it off, VMs using NAT can still get online, but your PC can't connect to them directly through this adapter.</p>
 <div class="cmd"><pre><code>Disable-NetAdapter "VMware Network Adapter VMnet8"</code></pre></div>
 <h3>Someone can't connect through Tailscale</h3>
 <p>Run <code>tailscale status</code> on the server PC. If it says <i>Tailscale is stopped</i>, run <code>tailscale up</code>. Then check that the PC is awake, that the viewer's Tailscale is connected, and that they use the <code>100.</code> address instead of <code>&lt;LAN_IP&gt;</code>.</p>
 <h3>One app can't connect to another</h3>
 <p>Check that you used the service name instead of <code>localhost</code>, that the port is right, and that Allowed Hosts includes the service name.</p>
+<h3>Radarr or Sonarr says "No indexers available"</h3>
+<p>Prowlarr hasn't passed its indexers on, so nothing can be found or downloaded. In Prowlarr, open <i>Settings &gt; Apps</i>. If Radarr or Sonarr is missing, add it as in <a href="#prowlarr">step 6</a>, then click <b>Sync App Indexers</b>. Adding indexers to Prowlarr alone isn't enough.</p>
 <h3>A request is approved but never downloads</h3>
 <p>In Seerr, go to <i>Settings &gt; Services</i>, edit Radarr and Sonarr, and check that <b>Default Server</b> is on for both. Without a default, Seerr approves the request but doesn't send it anywhere.</p>
 <h3>No download is found for a request</h3>
@@ -440,6 +475,10 @@ sudo docker run --rm --network host -v "$PWD:/stack:ro" mcr.microsoft.com/powers
 <h3>Override and Grab doesn't replace the current download</h3>
 <p>In <b>Interactive Search</b>, <i>Override and Grab</i> only corrects how Radarr or Sonarr identified the release, such as its episodes, quality or language. It adds the new download and leaves the ones already in the queue running, so you can end up downloading the same episodes twice.</p>
 <p>To switch to another release, go to <i>Activity &gt; Queue</i> and remove the old downloads, choosing to remove them from the download client too. Then grab the new one.</p>
+<h3>The dashboard or Telegram bot shows 401 or 403 errors</h3>
+<p>If the errors name an app such as Radarr, Seerr or Jellyfin, the container still has an old or empty API key. Check the keys in <code>.env</code>, then run <code>docker compose up -d</code>. A plain restart doesn't load changes from <code>.env</code>.</p>
+<h3>The Telegram bot logs "409 Conflict"</h3>
+<p>Another copy of the bot is running with the same token, for example on a second computer or a server, and Telegram only delivers messages to one of them. Stop the other copy, or create a separate bot with <b>@BotFather</b> for each installation.</p>
 <h3>The Telegram bot doesn't answer</h3>
 <p>Run <code>docker logs telegram-bot --tail 20</code>. <i>401 Unauthorized</i> means the token is wrong, and <i>ignored message from chat</i> shows an ID that isn't in <code>TELEGRAM_CHAT_ID</code>. If it answers you in private but not in a group, the group's own ID is missing: see <b>Use the bot in a group</b> in <a href="#telegram">step 10</a>. If new commands are missing from the menu, restart your Telegram app.</p>
 <h3>New files don't appear in Jellyfin</h3>

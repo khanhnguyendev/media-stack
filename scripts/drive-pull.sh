@@ -52,7 +52,7 @@ free=$(df --output=avail -B1 "$media" | tail -1)
     fail "$path needs $((need / 1000000000)) GB and only $((free / 1000000000)) GB is free"
 
 echo "Copying $path ($((need / 1000000)) MB) to $media/$path"
-rclone copy "$REMOTE/$path" "$media/$path" "${only[@]}" --transfers 2 --stats 30s --stats-one-line --stats-log-level NOTICE
+rclone copy "$REMOTE/$path" "$media/$path" "${only[@]}" --transfers 4 --stats 30s --stats-one-line --stats-log-level NOTICE
 # The containers run as this user.
 chown -R 1000:1000 "$media/$kind/$(cut -d/ -f2 <<<"$path")"
 

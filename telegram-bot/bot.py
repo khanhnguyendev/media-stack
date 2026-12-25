@@ -1384,7 +1384,14 @@ def copy_progress(copy):
     stats = drive("core/stats", group=copy["group"])
     done, total, speed, eta = (stats.get(k) or 0 for k in ("bytes", "totalBytes", "speed", "eta"))
     line = f"{done / total:.0%} of {size(total)} · {size(speed)}/s" if total else "Starting"
-    return line + (f" · {duration(eta)} left" if eta else "")
+    lines = [line + (f" · {duration(eta)} left" if eta else "")]
+    if stats.get("totalTransfers"):
+        lines.append(f"📄 {stats.get('transfers', 0)} of {stats['totalTransfers']} files done")
+    for file in stats.get("transferring") or []:
+        name = escape(file["name"].split("/")[-1])
+        speed = file.get("speedAvg") or file.get("speed") or 0
+        lines.append(f"▸ {name}\n   {file.get('percentage') or 0}% of {size(file['size'])} · {size(speed)}/s")
+    return "\n".join(lines)
 
 
 def start_copy(path, group):
@@ -1395,7 +1402,7 @@ def start_copy(path, group):
         dstFs=f"/media/{path}",
         _async=True,
         _group=group,
-        _config={"Transfers": 2, "MaxDepth": 3 - path.count("/")},
+        _config={"Transfers": 4, "MaxDepth": 3 - path.count("/")},
         _filter={"IncludeRule": ["*.{" + patterns + "}"], "IgnoreCase": True},
     )["jobid"]
 

@@ -117,7 +117,11 @@ class FakeServices:
                 raise bot.ServiceError("Google Drive: job not found")
             return self.jobs[body["jobid"]]
         if command == "core/stats":
-            return {"bytes": 50, "totalBytes": 100, "speed": 10, "eta": 60}
+            file = {"name": "Season 01/<a>.mkv", "size": 80, "percentage": 63, "speedAvg": 7}
+            return {
+                "bytes": 50, "totalBytes": 100, "speed": 10, "eta": 60,
+                "transfers": 1, "totalTransfers": 3, "transferring": [file, {"name": "b.mkv", "size": 5}],
+            }  # fmt: skip
         raise AssertionError(f"unexpected Drive command: {command}")
 
     def telegram(self, method, http_timeout=15, **body):
@@ -538,7 +542,9 @@ class DriveTest(BotTest):
         self.assertEqual(self.fake.copied, ["gdrive:" + self.FILM])
         self.assertIn("already being copied", self.press(copy))
         self.command("/sync")
-        self.assertIn("50% of 100 B", self.last()["text"])
+        text = self.last()["text"]
+        for part in ("50% of 100 B", "1 of 3 files done", "▸ &lt;a&gt;.mkv\n   63% of 80 B · 7 B/s", "▸ b.mkv\n   0%"):
+            self.assertIn(part, text)
 
         self.assertEqual(self.sent(), [])
         self.fake.jobs[1].update(finished=True, success=True)

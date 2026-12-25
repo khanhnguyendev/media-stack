@@ -433,7 +433,7 @@ sudo docker run --rm --network host -v "$PWD:/stack:ro" mcr.microsoft.com/powers
 <li>In <code>.env</code>, set <code>DRIVE_FOLDER_ID</code> to the last part of the shared folder's link and add <code>drive</code> to <code>COMPOSE_PROFILES</code>. Then run <code>sudo docker compose up -d</code>.</li>
 <li>Send <code>/sync</code> to the bot. It lists the titles that are on Drive but not on the server. Tap a number, then <b>Copy to the server</b>. You can also send <code>/sync</code> followed by a folder's link.</li>
 </ol>
-<p>The bot tells you when the copy is done and has Jellyfin scan. Only videos and subtitles are copied, nothing is deleted on Drive, and a copy that is interrupted by a restart goes on by itself. A title without a video is still uploading to Drive. Only admins can start a copy.</p>
+<p>While it copies, <code>/sync</code> shows the speed and each file being copied. Tap <b>Refresh</b> for new numbers. The bot tells you when the copy is done and has Jellyfin scan. Only videos and subtitles are copied, nothing is deleted on Drive, and a copy that is interrupted by a restart goes on by itself. A title without a video is still uploading to Drive. Only admins can start a copy.</p>
 <p>Without the bot, install <a href="https://rclone.org/downloads/">rclone</a> on the server and run <code>sudo ./scripts/drive-pull.sh "&lt;folder link&gt;"</code>, which uses the same settings.</p>
 <p>To take the access away, stop sharing the folder with the service account, or delete its key in the Google Cloud console.</p>
 <h3>Allow torrent traffic</h3>

@@ -96,7 +96,7 @@ services:
     image: ghcr.io/gethomepage/homepage:v2.10.0
     container_name: homepage
     environment:
-      - HOMEPAGE_ALLOWED_HOSTS=localhost:3000,127.0.0.1:3000,localhost:13000,127.0.0.1:13000
+      - HOMEPAGE_ALLOWED_HOSTS=localhost:3000,127.0.0.1:3000,homepage:3000,localhost:13000,127.0.0.1:13000
       - HOMEPAGE_VAR_LAN_IP=${LAN_IP:?Set LAN_IP in .env}
       - HOMEPAGE_VAR_TITLE=${HOMEPAGE_TITLE:-Media}
       - HOMEPAGE_VAR_JELLYFIN_KEY=${JELLYFIN_KEY:-}

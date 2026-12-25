@@ -42,6 +42,7 @@ class FakeServices:
         self.drive_items = []
         self.jobs = {}
         self.copied = []  # source folders
+        self.lookup = []
 
     def api(self, service, path, body=None, method=None, form=None, **params):
         method = method or ("GET" if body is None and form is None else "POST")
@@ -64,6 +65,12 @@ class FakeServices:
 
     def read(self, service, path, params):
         if service in ("Radarr", "Sonarr"):
+            if path.endswith("/lookup"):
+                return self.lookup
+            if path == "/api/v3/rootfolder":
+                return [{"path": "/downloads/movies" if service == "Radarr" else "/downloads/tvshows"}]
+            if path == "/api/v3/qualityprofile":
+                return [{"id": 1, "name": "Any"}, {"id": 4, "name": "HD-1080p"}]
             if path == "/api/v3/queue":
                 return {"records": self.queue[service]}
             if path == "/api/v3/history":
@@ -550,6 +557,8 @@ class DriveTest(BotTest):
         self.fake.jobs[1].update(finished=True, success=True)
         (text,) = self.sent()
         self.assertIn("COPIED FROM DRIVE", text)
+        self.assertIn("not sure which title", text)
+        self.assertIn("not sure which title", self.press("adopt:" + self.FILM_ID))
         self.assertEqual(self.fake.changes("Jellyfin"), [("POST", "/Library/Refresh")])
         self.assertEqual(self.sent(), [])
 
@@ -589,6 +598,53 @@ class DriveTest(BotTest):
         self.command("/sync")
         self.assertIn("Nothing new", self.last()["text"])
         self.assertIn("already on the server", self.press("copy:id-movies-Film"))
+
+    def added(self):
+        """The body and path of the last change in Radarr or Sonarr."""
+        return next((m, p, body) for s, m, p, body, _ in reversed(self.fake.calls) if s in ("Radarr", "Sonarr"))
+
+    def test_identify(self):
+        self.fake.lookup = [
+            {"title": "Ice Age", "year": 2002, "tmdbId": 425}, {"title": "The Ice Age Horse", "year": 2002, "tmdbId": 9},
+            {"title": "Time Out (2009)", "year": 2009, "tmdbId": 7}, {"title": "Twin", "year": 2001, "tmdbId": 1},
+            {"title": "Twin", "year": 2001, "tmdbId": 2}, {"title": "No ID", "year": 2003, "tmdbId": 0},
+        ]  # fmt: skip
+        for name, expected in (
+            ("Ice Age (2002)", 425), ("ice.age (2002) 1080p", 425), ("Time Out (2009)", 7), ("Other [tmdbid-9]", 9),
+            ("Ice Age (2003)", None), ("Ice Age", None), ("Twin (2001)", None), ("No ID (2003)", None),
+        ):  # fmt: skip
+            with self.subTest(name):
+                self.assertEqual((bot.identify("movie", name) or {}).get("tmdbId"), expected)
+
+    def test_adds_a_movie_without_downloading(self):
+        self.fake.lookup = [{"title": "Film", "year": 2020, "tmdbId": 5}]
+        self.assertIsNone(bot.add_to_library("movies/Film (2020)"))
+        method, path, body = self.added()
+        self.assertEqual((method, path, body["path"]), ("POST", "/api/v3/movie", "/downloads/movies/Film (2020)"))
+        self.assertEqual((body["monitored"], body["qualityProfileId"]), (False, 4))
+        self.assertEqual(body["addOptions"], {"searchForMovie": False})
+
+    def test_adds_a_show_from_a_season_folder(self):
+        seasons = [{"seasonNumber": 1, "monitored": True}]
+        self.fake.lookup = [{"title": "Show", "year": 2009, "tmdbId": 6, "seasons": seasons}]
+        self.assertIsNone(bot.add_to_library("tvshows/Show (2009)/Season 01"))
+        _, path, body = self.added()
+        self.assertEqual((path, body["path"]), ("/api/v3/series", "/downloads/tvshows/Show (2009)"))
+        self.assertEqual((body["monitored"], body["seasons"][0]["monitored"]), (False, False))
+        self.assertEqual(body["addOptions"], {"monitor": "none", "searchForMissingEpisodes": False})
+
+    def test_known_titles(self):
+        self.fake.lookup = [{"title": "Film", "year": 2020, "tmdbId": 5}]
+        film = {"id": 3, "tmdbId": 5, "sizeOnDisk": 9, "path": "/downloads/movies/Film (2020)"}
+        self.fake.movies = [film]
+        self.assertIsNone(bot.add_to_library("movies/Film (2020)"))
+        self.assertEqual(self.added()[1:], ("/api/v3/command", {"name": "RescanMovie", "movieId": 3}))
+        film["path"] = "/downloads/movies/Other"
+        self.assertIn("another folder", bot.add_to_library("movies/Film (2020)"))
+        film["sizeOnDisk"] = 0
+        self.fake.calls.clear()
+        self.assertIsNone(bot.add_to_library("movies/Film (2020)"))
+        self.assertEqual([m for m, _ in self.fake.changes("Radarr")], ["PUT", "POST"])
 
     def test_no_space(self):
         self.patch(DISK_RESERVE=10**18)

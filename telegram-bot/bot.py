@@ -1490,6 +1490,63 @@ def begin_copy(folder_id, who):
     return None
 
 
+def identify(kind, name):
+    """The Radarr or Sonarr lookup result for a folder name, or None unless it is certain."""
+    app, path = ("Radarr", "movie") if kind == "movie" else ("Sonarr", "series")
+    tag = re.search(r"[\[{]tmdb(?:id)?[-=](\d+)[\]}]", name, re.I)
+    year = re.search(r"^(.+?) \((\d{4})\)", name)
+    if not tag and not year:
+        return None
+    term = f"tmdb:{tag[1]}" if tag else year[0]
+    found = api(app, f"/api/v3/{path}/lookup", term=term)
+    if tag:
+        found = [f for f in found if f.get("tmdbId") == int(tag[1])]
+    else:
+
+        def plain(title):
+            # Sonarr adds the year to some titles.
+            return re.sub(r"[\W_]", "", re.sub(r" \(\d{4}\)$", "", title)).lower()
+
+        found = [f for f in found if f.get("year") == int(year[2]) and plain(f["title"]) == plain(year[1])]
+    return found[0] if len(found) == 1 and found[0].get("tmdbId") else None
+
+
+def add_to_library(path):
+    """Tell Radarr or Sonarr about a copied title, so it can be deleted and gets subtitles.
+
+    It is added unmonitored: nothing is downloaded for it. Returns what went wrong, or None.
+    """
+    folder, name = path.split("/")[:2]
+    kind = "movie" if folder == "movies" else "tv"
+    app, route = ("Radarr", "movie") if kind == "movie" else ("Sonarr", "series")
+    match = identify(kind, name)
+    if not match:
+        return f"{app} is not sure which title this is. Name the folder like “Title (2020)”"
+    place = api(app, "/api/v3/rootfolder")[0]["path"].rstrip("/") + "/" + name
+    known = managed(kind, match["tmdbId"])
+    if known and known["path"].rstrip("/") != place:
+        if disk_size(known):
+            return f"{app} already has this title in another folder: {known['path']}"
+        api(app, f"/api/v3/{route}/{known['id']}", body=known | {"path": place}, method="PUT")
+    if known:
+        command = {"name": "RescanMovie", "movieId": known["id"]}
+        if kind == "tv":
+            command = {"name": "RescanSeries", "seriesId": known["id"]}
+        api(app, "/api/v3/command", body=command)
+        return None
+    profiles = api(app, "/api/v3/qualityprofile")
+    profile = next((p for p in profiles if p["name"] == "HD-1080p"), profiles[0])
+    title = match | {"path": place, "qualityProfileId": profile["id"], "monitored": False}
+    if kind == "movie":
+        title["addOptions"] = {"searchForMovie": False}
+    else:
+        title["seasons"] = [s | {"monitored": False} for s in match.get("seasons", [])]
+        title["seasonFolder"] = True
+        title["addOptions"] = {"monitor": "none", "searchForMissingEpisodes": False}
+    api(app, f"/api/v3/{route}", body=title)
+    return None
+
+
 def cmd_health(_):
     lines = [f"{'🟢' if ok else '🔴'} {name}" for name, ok in check_services().items()]
     warnings = []
@@ -1708,6 +1765,11 @@ def press(data, message, user):
         details = [("📦 Size", size(copy["size"]))]
         announce(notice("☁️ COPY STARTED", drive_title(copy["path"]), who, None, details), [[SYNC_REFRESH]])
         return None
+    if action == "adopt":
+        folder = drive_folders().get(args[0])
+        if not folder:
+            return "This folder is not on Drive any more."
+        return add_to_library(folder["path"]) or "✅ Added to Radarr or Sonarr."
     if action == "scan":
         api("Jellyfin", "/Library/Refresh", body={})
         log("Jellyfin scan by user", user["id"])
@@ -2234,7 +2296,16 @@ class Monitor:
                 self.notify(notice("❌ COPY FAILED", title, copy["who"], None, details), again)
                 continue
             details = [("📦 Size", size(copy["size"])), ("⏱ Took", duration(time.time() - copy["since"]))]
-            self.notify(notice("✅ COPIED FROM DRIVE", title, copy["who"], None, details))
+            try:
+                problem = add_to_library(copy["path"])
+            except ServiceError as error:
+                log(error)
+                problem = str(error)
+            buttons = []
+            if problem:
+                details.append(("⚠️ Not in Radarr or Sonarr", problem))
+                buttons = [[("🔁 Try to add it again", f"adopt:{folder_id}")]]
+            self.notify(notice("✅ COPIED FROM DRIVE", title, copy["who"], None, details), buttons)
             api("Jellyfin", "/Library/Refresh", body={})
 
     def heartbeat(self):

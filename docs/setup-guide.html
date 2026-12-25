@@ -294,6 +294,7 @@ E:\media\tvshows\Show Name\Season 01\Show Name S01E01.mkv</code></pre></div>
 <tr><td><code>/recent</code>, <code>/upcoming</code></td><td>What was just added, and what comes out in the next 14 days</td></tr>
 <tr><td><code>/watching</code></td><td>Who is watching what</td></tr>
 <tr><td><code>/subtitles</code></td><td>Titles missing Vietnamese subtitles, with a button to search for them now</td></tr>
+<tr><td><code>/sync</code></td><td>Titles on Google Drive that are not on the server, with buttons to copy them. Needs <a href="#vps">Copy titles from Google Drive</a></td></tr>
 <tr><td><code>/disk</code>, <code>/health</code></td><td>Free space and the largest titles, and each service with its warnings</td></tr>
 </table></div>
 <h3>Request a title from Telegram</h3>
@@ -421,23 +422,20 @@ git clone &lt;your-repo-url&gt; media-stack &amp;&amp; cd media-stack</code></pr
 <div class="cmd"><pre><code>sudo docker run --rm --network host -v "$PWD:/stack:ro" mcr.microsoft.com/powershell pwsh -File /stack/scripts/add-prowlarr-indexers.ps1 -BaseUrl http://127.0.0.1:9696
 sudo docker run --rm --network host -v "$PWD:/stack:ro" mcr.microsoft.com/powershell pwsh -File /stack/scripts/setup-bazarr.ps1 -BaseUrl http://127.0.0.1:6767</code></pre></div>
 <h3>Copy titles from Google Drive</h3>
-<p>If you keep films on Google Drive, the server can copy one from its folder link. On Drive, use the folders <code>media/movies</code> and <code>media/tvshows</code>, with one folder per title, such as <code>media/movies/Example Movie (2020)</code> or <code>media/tvshows/Example Show/Season 01</code>.</p>
+<p>If you keep films on Google Drive, the Telegram bot can copy them to the server. On Drive, make one folder that holds <code>movies</code> and <code>tvshows</code>, with a folder per title inside, such as <code>movies/Example Movie (2020)</code> or <code>tvshows/Example Show/Season 01</code>.</p>
 <ol>
-<li>Install rclone on the server from <a href="https://rclone.org/downloads/">rclone.org/downloads</a>.</li>
 <li>Create a service account, an account for the server that sees only what you share with it. In the <a href="https://console.cloud.google.com/projectcreate">Google Cloud console</a>, create a project and enable the <a href="https://console.cloud.google.com/apis/library/drive.googleapis.com">Google Drive API</a>. Under <a href="https://console.cloud.google.com/iam-admin/serviceaccounts">Service accounts</a>, create an account without any role. Open it, then choose <b>Keys</b> → <b>Add key</b> → <b>Create new key</b> → <b>JSON</b>.</li>
-<li>On Drive, share the <code>media</code> folder with the service account's email address as <b>Viewer</b>.</li>
-<li>Copy the JSON file to <code>/root/.config/rclone/gdrive.json</code> on the server. Keep it private: anyone who has it can read the shared folder. Then connect rclone. The folder ID is the last part of the <code>media</code> folder's link:</li>
+<li>On Drive, share the folder that holds <code>movies</code> and <code>tvshows</code> with the service account's email address as <b>Viewer</b>.</li>
+<li>Save the JSON file as <code>rclone/gdrive.json</code> in the stack's folder on the server. Keep it private: anyone who has it can read the shared folder. Then let only the container's user read it:</li>
 </ol>
-<div class="cmd"><pre><code>sudo chmod 600 /root/.config/rclone/gdrive.json
-sudo rclone config create gdrive drive scope=drive.readonly service_account_file=/root/.config/rclone/gdrive.json root_folder_id=&lt;folder-id&gt;
-sudo rclone lsd gdrive:</code></pre></div>
-<p>The last command should list <code>movies</code> and <code>tvshows</code>.</p>
-<ol start="5">
-<li>On the server, run the script with the link to a title or season folder. Keep the quotes:</li>
+<div class="cmd"><pre><code>sudo chown -R 1000:1000 rclone &amp;&amp; sudo chmod 600 rclone/gdrive.json</code></pre></div>
+<ol start="4">
+<li>In <code>.env</code>, set <code>DRIVE_FOLDER_ID</code> to the last part of the shared folder's link and add <code>drive</code> to <code>COMPOSE_PROFILES</code>. Then run <code>sudo docker compose up -d</code>.</li>
+<li>Send <code>/sync</code> to the bot. It lists the titles that are on Drive but not on the server. Tap a number, then <b>Copy to the server</b>. You can also send <code>/sync</code> followed by a folder's link.</li>
 </ol>
-<div class="cmd"><pre><code>sudo ./scripts/drive-pull.sh "https://drive.google.com/drive/folders/..."</code></pre></div>
-<p>The script finds out whether it is a film or a show, copies its videos and subtitles to the matching media folder and tells Jellyfin to scan. Wait until the upload to Drive has finished before running it. It deletes nothing on Drive. If the copy is interrupted, run it again.</p>
-<p>To take the access away, stop sharing the <code>media</code> folder with the service account, or delete its key in the Google Cloud console.</p>
+<p>The bot tells you when the copy is done and has Jellyfin scan. Only videos and subtitles are copied, nothing is deleted on Drive, and a copy that is interrupted by a restart goes on by itself. A title without a video is still uploading to Drive. Only admins can start a copy.</p>
+<p>Without the bot, install <a href="https://rclone.org/downloads/">rclone</a> on the server and run <code>sudo ./scripts/drive-pull.sh "&lt;folder link&gt;"</code>, which uses the same settings.</p>
+<p>To take the access away, stop sharing the folder with the service account, or delete its key in the Google Cloud console.</p>
 <h3>Allow torrent traffic</h3>
 <div class="note warn"><b>Check your provider's terms.</b> Many VPS providers forbid torrents and suspend servers that use them. No firewall setting changes that, so choose a provider whose terms allow BitTorrent. A VPS also has no home router to hide behind: its IP is visible to every peer.</div>
 <p>qBittorrent accepts connections from peers on port <code>6881</code>, both TCP and UDP. The setup script opens it in <code>ufw</code> if <code>ufw</code> is active. If the server says <code>ufw: command not found</code>, it isn't installed and there is nothing to open there.Many providers also have their own firewall in the control panel (called a security group, security list or cloud firewall). If yours does, add these inbound rules there:</p>

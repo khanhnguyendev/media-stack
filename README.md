@@ -151,7 +151,7 @@ The bot tells you when:
 - a service stops responding or recovers
 - the media drive is almost full
 
-Commands: `/status`, `/downloading`, `/search <name>`, `/requests`, `/library`, `/recent`, `/upcoming`, `/watching`, `/subtitles` (titles missing Vietnamese subtitles), `/disk`, `/health`, `/help`.
+Commands: `/status`, `/downloading`, `/search <name>`, `/requests`, `/library`, `/recent`, `/upcoming`, `/watching`, `/subtitles` (titles missing Vietnamese subtitles), `/sync` (copy titles from Google Drive), `/disk`, `/health`, `/help`.
 
 To set it up, fill in the API keys from [Dashboard](#dashboard) first, then:
 

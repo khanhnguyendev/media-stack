@@ -39,6 +39,9 @@ class FakeServices:
         self.jellyfin = []
         self.sessions = []
         self.limit = 0
+        self.drive_items = []
+        self.jobs = {}
+        self.copied = []  # source folders
 
     def api(self, service, path, body=None, method=None, form=None, **params):
         method = method or ("GET" if body is None and form is None else "POST")
@@ -99,11 +102,34 @@ class FakeServices:
             return info
         raise AssertionError(f"unexpected request: {service} {path}")
 
+    def drive(self, command, **body):
+        if command == "operations/list":
+            depth = body["remote"].count("/") + 1 if body["remote"] else 0
+            inside = [i for i in self.drive_items if i["Path"].startswith(body["remote"] + "/" if depth else "")]
+            return {"list": [i for i in inside if depth or "/" not in i["Path"]]}
+        if command == "sync/copy":
+            self.copied.append(body["srcFs"])
+            job = len(self.copied)
+            self.jobs[job] = {"group": body["_group"], "finished": False, "success": False}
+            return {"jobid": job}
+        if command == "job/status":
+            if body["jobid"] not in self.jobs:
+                raise bot.ServiceError("Google Drive: job not found")
+            return self.jobs[body["jobid"]]
+        if command == "core/stats":
+            return {"bytes": 50, "totalBytes": 100, "speed": 10, "eta": 60}
+        raise AssertionError(f"unexpected Drive command: {command}")
+
     def telegram(self, method, http_timeout=15, **body):
         self.messages.append((method, body))
 
     def changes(self, service=None):
         return [(m, p) for s, m, p, _, _ in self.calls if service in (None, s)]
+
+
+def drive_item(path, num=None):
+    name = path.split("/")[-1]
+    return {"Path": path, "Name": name, "IsDir": num is None, "Size": num or -1, "ID": "id-" + path.replace("/", "-").replace(" ", "")}
 
 
 def torrent(**changes):
@@ -155,6 +181,9 @@ class BotTest(unittest.TestCase):
             HEALTHCHECK_URL="",
             GENRES={},
             RETRIED=set(),
+            COPIES={},
+            DRIVE_FOLDER_ID="root",
+            drive=self.fake.drive,
         )
         sleep = mock.patch.object(bot.time, "sleep")
         sleep.start()
@@ -462,6 +491,103 @@ class DeleteTest(BotTest):
         text, buttons = bot.largest()
         self.assertLess(text.index("Example Show"), text.index("Example Movie"))
         self.assertEqual(buttons, [[("1", "pick:tv:200"), ("2", "pick:movie:100")]])
+
+
+class DriveTest(BotTest):
+    FILM = "movies/Film <1> (2020)"
+    FILM_ID = "id-movies-Film<1>(2020)"
+
+    def setUp(self):
+        super().setUp()
+        self.fake.drive_items = [
+            drive_item("movies"), drive_item(self.FILM), drive_item(self.FILM + "/film.MKV", 1000),
+            drive_item(self.FILM + "/film.vi.srt", 10), drive_item(self.FILM + "/setup.dll", 5),
+            drive_item("tvshows"), drive_item("tvshows/Show"), drive_item("tvshows/Show/Season 01"),
+            drive_item("tvshows/Show/Season 01/subs.zip", 7),
+            drive_item("torrents"), drive_item("torrents/Raw"), drive_item("torrents/Raw/raw.mkv", 99),
+        ]  # fmt: skip
+        self.monitor = bot.Monitor()
+
+    def sent(self):
+        self.monitor.state["outbox"].clear()
+        self.monitor.check_copies()
+        return [text for chat, text, *_ in self.monitor.state["outbox"] if chat == "1"]
+
+    def on_server(self, name, num):
+        os.makedirs(os.path.join(self.folder.name, "movies/Film"), exist_ok=True)
+        with open(os.path.join(self.folder.name, "movies/Film", name), "wb") as file:
+            file.write(b"x" * num)
+
+    def test_not_set_up(self):
+        self.patch(DRIVE_FOLDER_ID="")
+        self.command("/sync")
+        self.assertIn("not set up", self.last()["text"])
+
+    def test_list_card_and_copy(self):
+        self.command("/sync")
+        text = self.last()["text"]
+        self.assertIn("1. 🎬 Film &lt;1&gt; (2020) · 1010 B", text)
+        self.assertIn("1 without a video", text)
+        self.assertNotIn("Raw", text)
+        self.press(self.button("1"), user=GUEST)
+        self.assertIn("1 videos, 1 subtitles", self.last()["text"])
+        copy = self.button("Copy to the server")
+        self.assertIn("permission", self.press(copy, user=GUEST))
+        self.assertEqual(self.fake.copied, [])
+        self.assertEqual(self.press(copy), "")
+        self.assertEqual(self.fake.copied, ["gdrive:" + self.FILM])
+        self.assertIn("already being copied", self.press(copy))
+        self.command("/sync")
+        self.assertIn("50% of 100 B", self.last()["text"])
+
+        self.assertEqual(self.sent(), [])
+        self.fake.jobs[1].update(finished=True, success=True)
+        (text,) = self.sent()
+        self.assertIn("COPIED FROM DRIVE", text)
+        self.assertEqual(self.fake.changes("Jellyfin"), [("POST", "/Library/Refresh")])
+        self.assertEqual(self.sent(), [])
+
+    def test_copy_survives_restarts(self):
+        self.press("copy:" + self.FILM_ID)
+        self.monitor.save()
+        bot.COPIES.clear()
+        self.fake.jobs = {1: {"group": "another job", "finished": True, "success": True}}
+        self.monitor = bot.Monitor()
+        self.assertEqual(self.sent(), [])
+        self.assertEqual(len(self.fake.copied), 2)
+        self.fake.jobs[2].update(finished=True, error="quota")
+        (text,) = self.sent()
+        self.assertIn("COPY FAILED", text)
+        self.assertIn("quota", text)
+
+    def test_links(self):
+        for link, answer in (
+            ("https://drive.google.com/drive/u/0/folders/0123456789", "not the link"),
+            ("https://example.com", "not the link"),
+        ):
+            self.command("/sync " + link)
+            self.assertIn(answer, self.last()["text"])
+        self.fake.drive_items[1]["ID"] = "1aB_-456789"
+        self.command("/sync https://drive.google.com/drive/folders/1aB_-456789?usp=sharing")
+        self.assertIn("Copy to the server", str(self.last()["reply_markup"]))
+
+    def test_only_what_is_missing(self):
+        self.fake.drive_items = [
+            drive_item("movies"), drive_item("movies/Film"),
+            drive_item("movies/Film/a.mkv", 100), drive_item("movies/Film/a.srt", 5),
+        ]  # fmt: skip
+        self.on_server("a.mkv", 100)
+        self.command("/sync")
+        self.assertIn("Film · 5 B", self.last()["text"])
+        self.on_server("a.srt", 5)
+        self.command("/sync")
+        self.assertIn("Nothing new", self.last()["text"])
+        self.assertIn("already on the server", self.press("copy:id-movies-Film"))
+
+    def test_no_space(self):
+        self.patch(DISK_RESERVE=10**18)
+        self.assertIn("Not enough space", self.press("copy:" + self.FILM_ID))
+        self.assertEqual(self.fake.copied, [])
 
 
 class MonitorTest(BotTest):

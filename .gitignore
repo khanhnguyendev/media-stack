@@ -1,6 +1,7 @@
 .env
 docker-compose.override.yml
 caddy/
+rclone/
 
 # Homepage generates extra files and logs next to its config
 homepage/*

@@ -2,12 +2,13 @@
 
 Admins can also create, approve and decline Seerr requests, start searches in Radarr,
 Sonarr and Bazarr, scan the Jellyfin library, pause or cancel downloads, limit the download
-speed, and delete titles with their files. By itself the bot only starts that scan, after an
+speed, copy titles from Google Drive, and delete titles with their files. By itself the bot only starts that scan, after an
 import. Standard library only.
 """
 
 import json
 import os
+import re
 import shutil
 import threading
 import time
@@ -29,6 +30,8 @@ LAN_IP = os.environ.get("LAN_IP", "localhost")
 HEALTHCHECK_URL = os.environ.get("HEALTHCHECK_URL", "").strip()
 LOW_DISK_GB = float(os.environ.get("LOW_DISK_GB") or 50)
 MEDIA_DIR = "/media"
+DRIVE_FOLDER_ID = os.environ.get("DRIVE_FOLDER_ID", "").strip()  # empty: /sync is not set up
+DRIVE_URL = "http://rclone:5572"
 STATE_FILE = "/state/state.json"
 
 POLL_SECONDS = 30
@@ -1306,6 +1309,180 @@ def cmd_disk(_):
     return f"💾 {disk_line()}" + checked(), [[LARGEST_BUTTON]]
 
 
+# --- Google Drive -------------------------------------------------------------
+
+DRIVE_KINDS = {"movies": "🎬", "tvshows": "📺"}
+VIDEOS = (".mkv", ".mp4", ".m4v", ".avi", ".mov", ".webm", ".ts", ".m2ts")
+SUBTITLES = (".srt", ".ass", ".ssa", ".sub", ".idx", ".sup", ".vtt")
+DISK_RESERVE = 5 * 1024**3  # space a copy must leave free
+HEAVY_FILE = 25 * 1024**3
+COPIES = {}  # Drive folder ID -> running copy. The monitor saves it and reports the result.
+
+
+def drive(command, **body):
+    """Call rclone, which reads Google Drive and writes the media folder."""
+    try:
+        return json.loads(fetch(f"{DRIVE_URL}/{command}", body=body, timeout=60))
+    except urllib.error.HTTPError as error:
+        try:
+            reason = json.loads(error.read())["error"]
+        except (ValueError, KeyError):
+            reason = error
+        raise ServiceError(f"Google Drive: {reason}") from error
+    except Exception as error:
+        raise ServiceError(f"Google Drive: {error}") from error
+
+
+def drive_folders():
+    """Every title and season folder on Drive by ID, with its videos and subtitles."""
+    folders = {}
+    present = {item["Name"] for item in drive("operations/list", fs="gdrive:", remote="")["list"]}
+    for kind in DRIVE_KINDS:
+        if kind not in present:
+            continue
+        # Title, season and file: looking deeper takes minutes when other folders are mixed in.
+        items = drive(
+            "operations/list",
+            fs="gdrive:",
+            remote=kind,
+            opt={"recurse": True, "noModTime": True},
+            _config={"MaxDepth": 3},
+        )["list"]
+        files = {
+            i["Path"]: i["Size"] for i in items if not i["IsDir"] and i["Path"].lower().endswith(VIDEOS + SUBTITLES)
+        }
+        for item in items:
+            path = item["Path"]
+            if item["IsDir"] and path.count("/") <= 2:
+                inside = {p: s for p, s in files.items() if p.startswith(path + "/")}
+                folders[item["ID"]] = {"id": item["ID"], "path": path, "files": inside}
+    return folders
+
+
+def drive_title(path):
+    kind, _, name = path.partition("/")
+    return f"{DRIVE_KINDS[kind]} {name.replace('/', ' – ')}"
+
+
+def has_video(files):
+    return any(path.lower().endswith(VIDEOS) for path in files)
+
+
+def not_copied(files):
+    """The files that are not on the server yet, or only with another size."""
+
+    def here(path):
+        try:
+            return os.path.getsize(os.path.join(MEDIA_DIR, path))
+        except OSError:
+            return -1
+
+    return {path: num for path, num in files.items() if here(path) != num}
+
+
+def copy_progress(copy):
+    stats = drive("core/stats", group=copy["group"])
+    done, total, speed, eta = (stats.get(k) or 0 for k in ("bytes", "totalBytes", "speed", "eta"))
+    line = f"{done / total:.0%} of {size(total)} · {size(speed)}/s" if total else "Starting"
+    return line + (f" · {duration(eta)} left" if eta else "")
+
+
+def start_copy(path, group):
+    patterns = ",".join(ending[1:] for ending in VIDEOS + SUBTITLES)
+    return drive(
+        "sync/copy",
+        srcFs=f"gdrive:{path}",
+        dstFs=f"/media/{path}",
+        _async=True,
+        _group=group,
+        _config={"Transfers": 2, "MaxDepth": 3 - path.count("/")},
+        _filter={"IncludeRule": ["*.{" + patterns + "}"], "IgnoreCase": True},
+    )["jobid"]
+
+
+SYNC_REFRESH = ("🔄 Refresh", "synclist")
+
+
+def cmd_sync(query):
+    if not DRIVE_FOLDER_ID:
+        return "Google Drive is not set up. See <b>Copy titles from Google Drive</b> in the setup guide."
+    folders = drive_folders()
+    if "://" in query:
+        link = re.search(r"(?:folders/|[?&]id=)([\w-]{10,})", query)
+        folder = folders.get(link[1]) if link else None
+        if not folder:
+            return "This is not the link of a folder inside <b>movies</b> or <b>tvshows</b> on Drive."
+        return drive_card(folder)
+
+    parts = []
+    if COPIES:
+        lines = [f"{escape(drive_title(c['path']))}\n{copy_progress(c)}" for c in list(COPIES.values())]
+        parts.append(bold("☁️ Copying now") + "\n" + rows(lines))
+    ready, waiting = [], 0
+    for folder in sorted(folders.values(), key=lambda f: f["path"].lower()):
+        if folder["path"].count("/") != 1 or query.lower() not in folder["path"].partition("/")[2].lower():
+            continue
+        if not has_video(folder["files"]):
+            waiting += 1
+        elif folder["id"] not in COPIES and not_copied(folder["files"]):
+            ready.append(folder)
+    if ready:
+        lines = [
+            f"{n}. {escape(drive_title(f['path']))} · {size(sum(not_copied(f['files']).values()))}"
+            for n, f in enumerate(ready, 1)
+        ]
+        parts.append(bold("☁️ On Drive, not on the server") + "\n" + rows(lines))
+    elif not COPIES:
+        parts.append("✅ Nothing new to copy from Drive.")
+    if waiting:
+        parts.append(f"⏳ {waiting} without a video on Drive yet. The upload may still be running.")
+    buttons = [(str(n), f"drive:{f['id']}") for n, f in enumerate(ready[:MAX_ROWS], 1)]
+    return "\n\n".join(parts) + checked(), chunks(buttons, 5) + [[SYNC_REFRESH]]
+
+
+def drive_card(folder):
+    """One folder on Drive, with a button that copies it."""
+    head = bold(drive_title(folder["path"])) + "\n\n"
+    back = [("☁️ Drive", "synclist")]
+    if folder["id"] in COPIES:
+        return head + "☁️ Copying: " + copy_progress(COPIES[folder["id"]]) + checked(), [[SYNC_REFRESH]]
+    if not has_video(folder["files"]):
+        return head + "⏳ No video on Drive yet. The upload may still be running.", [back]
+    missing = not_copied(folder["files"])
+    if not missing:
+        return head + "✅ Already on the server.", [back]
+    videos = sum(path.lower().endswith(VIDEOS) for path in missing)
+    text = head + f"📦 {size(sum(missing.values()))}, {videos} videos, {len(missing) - videos} subtitles\n💾 {disk_line()}"
+    heavy = "remux" in folder["path"].lower() or any(
+        num > HEAVY_FILE or path.lower().endswith(".m2ts") or "remux" in path.lower() for path, num in missing.items()
+    )
+    if heavy:
+        text += "\n\n⚠️ This is a very large or raw disc file. It may not play smoothly."
+    return text, [[("☁️ Copy to the server", f"copy:{folder['id']}")], back]
+
+
+def begin_copy(folder_id, who):
+    """Start a copy. Returns text for a pop-up when it can't."""
+    folder = drive_folders().get(folder_id)
+    if not folder:
+        return "This folder is not on Drive any more."
+    path = folder["path"]
+    for copy in list(COPIES.values()):
+        if (path + "/").startswith(copy["path"] + "/") or (copy["path"] + "/").startswith(path + "/"):
+            return "This is already being copied."
+    if not has_video(folder["files"]):
+        return "There is no video on Drive yet."
+    need = sum(not_copied(folder["files"]).values())
+    if not need:
+        return "This is already on the server."
+    if need > shutil.disk_usage(MEDIA_DIR).free - DISK_RESERVE:
+        return f"Not enough space: this needs {size(need)}."
+    group = f"copy-{folder_id}"
+    job = start_copy(path, group)
+    COPIES[folder_id] = {"path": path, "group": group, "job": job, "who": who, "size": need, "since": time.time()}
+    return None
+
+
 def cmd_health(_):
     lines = [f"{'🟢' if ok else '🔴'} {name}" for name, ok in check_services().items()]
     warnings = []
@@ -1331,6 +1508,7 @@ COMMANDS = {
     "upcoming": (cmd_upcoming, "Releases in the next 14 days"),
     "watching": (cmd_watching, "Who is watching what on Jellyfin"),
     "subtitles": (cmd_subtitles, "Titles missing Vietnamese subtitles"),
+    "sync": (cmd_sync, "Copy titles from Google Drive: /sync, or /sync and a folder link"),
     "disk": (cmd_disk, "Free disk space and the largest titles"),
     "health": (cmd_health, "Each service and its warnings"),
     "help": (cmd_help, "List of commands"),
@@ -1430,6 +1608,16 @@ def press(data, message, user):
     if action == "refresh":
         show_downloads()
         return None
+    if action == "synclist":
+        reply = cmd_sync("")
+        edit(*((reply, []) if isinstance(reply, str) else reply))
+        return None
+    if action == "drive":
+        folder = drive_folders().get(args[0])
+        if not folder:
+            return "This folder is not on Drive any more."
+        edit(*drive_card(folder))
+        return None
     if action == "library":
         edit(*cmd_library(":".join(args[1:]), int(args[0])))
         return None
@@ -1504,6 +1692,15 @@ def press(data, message, user):
         RETRIED.add(request["id"])
         log("search again", request["id"], "by user", user["id"])
         return "Searching again. You get a message when a download starts, or in a few minutes if nothing is found."
+    if action == "copy":
+        problem = begin_copy(args[0], who)
+        if problem:
+            return problem
+        copy = COPIES[args[0]]
+        log("copy from Drive", args[0], "by user", user["id"])
+        details = [("📦 Size", size(copy["size"]))]
+        announce(notice("☁️ COPY STARTED", drive_title(copy["path"]), who, None, details), [[SYNC_REFRESH]])
+        return None
     if action == "scan":
         api("Jellyfin", "/Library/Refresh", body={})
         log("Jellyfin scan by user", user["id"])
@@ -1604,6 +1801,9 @@ class Monitor:
         self.state.setdefault("outbox", [])
         self.state.setdefault("alerts", {})
         self.state.setdefault("groups", {})
+        # The same object, so that a copy started from a button is saved with the state.
+        COPIES.update(self.state.get("copies", {}))
+        self.state["copies"] = COPIES
         self.next_search_check = 0
         self.next_heartbeat = 0
 
@@ -1657,6 +1857,7 @@ class Monitor:
             self.check_searches,
             self.check_watching,
             self.check_disk,
+            self.check_copies,
         ):
             try:
                 step()
@@ -2003,6 +2204,31 @@ class Monitor:
         details = [("📊 Free space", disk_line()), ("⚠️ Warning below", f"{LOW_DISK_GB:g} GB")]
         problem = ("💾 DISK ALMOST FULL", "🖥 Media drive", "System", details, None, [[LARGEST_BUTTON]])
         self.alert("disk", {"low": problem} if low else {}, after=0)
+
+    def check_copies(self):
+        for folder_id, copy in list(COPIES.items()):
+            try:
+                job = drive("job/status", jobid=copy["job"])
+            except ServiceError as error:
+                if "job not found" not in str(error):
+                    raise
+                job = {}
+            if job.get("group") != copy["group"]:
+                # rclone restarted and forgot the job. Files that are complete are skipped.
+                copy["job"] = start_copy(copy["path"], copy["group"])
+                continue
+            if not job["finished"]:
+                continue
+            del COPIES[folder_id]
+            title = drive_title(copy["path"])
+            if not job["success"]:
+                details = [("⚠️ Problem", (job.get("error") or "Unknown")[:300])]
+                again = [[("🔁 Try again", f"copy:{folder_id}")]]
+                self.notify(notice("❌ COPY FAILED", title, copy["who"], None, details), again)
+                continue
+            details = [("📦 Size", size(copy["size"])), ("⏱ Took", duration(time.time() - copy["since"]))]
+            self.notify(notice("✅ COPIED FROM DRIVE", title, copy["who"], None, details))
+            api("Jellyfin", "/Library/Refresh", body={})
 
     def heartbeat(self):
         if not HEALTHCHECK_URL or time.time() < self.next_heartbeat:

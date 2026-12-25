@@ -3,8 +3,8 @@
 #
 #   sudo ./scripts/drive-pull.sh <Google Drive folder link>
 #
-# The rclone remote "gdrive" must point at a Drive folder that contains "movies" and
-# "tvshows", and the link at a folder inside one of them. A season folder inside a show
+# DRIVE_FOLDER_ID in .env must be a Drive folder that contains "movies" and "tvshows", and
+# the link a folder inside one of them. A season folder inside a show
 # works too. Only videos and subtitles are copied. Nothing is deleted on either side,
 # and running it again continues an unfinished copy.
 set -euo pipefail
@@ -14,6 +14,11 @@ REMOTE=${DRIVE_REMOTE:-gdrive:}
 
 fail() { echo "Error: $*" >&2; exit 1; }
 get_env() { sed -n "s/^$1=//p" .env 2>/dev/null | tail -1 | tr -d '\r'; }
+
+export RCLONE_CONFIG_GDRIVE_TYPE=drive RCLONE_CONFIG_GDRIVE_SCOPE=drive.readonly
+export RCLONE_CONFIG_GDRIVE_SERVICE_ACCOUNT_FILE=$PWD/rclone/gdrive.json
+RCLONE_CONFIG_GDRIVE_ROOT_FOLDER_ID=$(get_env DRIVE_FOLDER_ID)
+export RCLONE_CONFIG_GDRIVE_ROOT_FOLDER_ID
 
 [ $# -eq 1 ] || fail "usage: $0 <Google Drive folder link>"
 id=$(sed -nE 's#.*(folders/|[?&]id=)([A-Za-z0-9_-]{10,}).*#\2#p' <<<"$1")

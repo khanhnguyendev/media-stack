@@ -144,6 +144,7 @@ services:
       - TELEGRAM_TOKEN=${TELEGRAM_TOKEN:-}
       - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID:-}
       - TELEGRAM_ADMIN_IDS=${TELEGRAM_ADMIN_IDS:-}
+      - DRIVE_FOLDER_ID=${DRIVE_FOLDER_ID:-}
       - LOW_DISK_GB=${LOW_DISK_GB:-50}
       - HEALTHCHECK_URL=${HEALTHCHECK_URL:-}
       - JELLYFIN_KEY=${JELLYFIN_KEY:-}
@@ -158,6 +159,26 @@ services:
       - telegram-bot-state:/state
       - ${MEDIA_PATH:?Set MEDIA_PATH in .env}:/media:ro
     init: true
+    restart: unless-stopped
+
+  # Copies titles from Google Drive when the Telegram bot's /sync asks for it. It has no login,
+  # so it is not published: only the other containers can reach it.
+  rclone:
+    profiles: ["drive"]
+    image: rclone/rclone:1.76.1
+    container_name: rclone
+    command: rcd --rc-addr=:5572 --rc-no-auth --cache-dir=/tmp
+    user: 1000:1000
+    environment:
+      - TZ=${TZ:-UTC}
+      - RCLONE_CONFIG=/tmp/rclone.conf
+      - RCLONE_CONFIG_GDRIVE_TYPE=drive
+      - RCLONE_CONFIG_GDRIVE_SCOPE=drive.readonly
+      - RCLONE_CONFIG_GDRIVE_SERVICE_ACCOUNT_FILE=/gdrive.json
+      - RCLONE_CONFIG_GDRIVE_ROOT_FOLDER_ID=${DRIVE_FOLDER_ID:-}
+    volumes:
+      - ./rclone/gdrive.json:/gdrive.json:ro
+      - ${MEDIA_PATH:?Set MEDIA_PATH in .env}:/media
     restart: unless-stopped
 
   # HTTPS for Jellyfin and Seerr on a server with a domain. scripts/setup-vps.sh writes caddy/Caddyfile.

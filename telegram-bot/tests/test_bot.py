@@ -544,6 +544,20 @@ class MonitorTest(BotTest):
         self.assertIn("SERVER STARTED", self.sent()[0])
         self.assertEqual(self.sent(), [])
 
+    def test_server_started_replaces_recovery_messages(self):
+        up = dict.fromkeys(bot.SERVICES, True)
+        self.patch(check_services=lambda: up)
+        up["Radarr"] = up["Sonarr"] = False
+        self.sent()
+        for name in ("Radarr", "Sonarr"):
+            self.monitor.state["alerts"][f"service:{name}"]["since"] -= 100
+        self.assertEqual(len(self.sent()), 2)
+        up["Radarr"] = up["Sonarr"] = True
+        self.patch(boot_id=lambda: "boot-2")
+        (text,) = self.sent()
+        self.assertIn("SERVER STARTED", text)
+        self.assertEqual(self.sent(), [])
+
     def watch(self, number, **changes):
         item = {
             "Id": f"e{number}", "Type": "Episode", "Name": f"Part {number}", "SeriesId": "s1",

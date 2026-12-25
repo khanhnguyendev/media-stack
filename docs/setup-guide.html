@@ -439,6 +439,15 @@ sudo docker run --rm --network host -v "$PWD:/stack:ro" mcr.microsoft.com/powers
 <p>If a container misbehaves or a change has not been picked up, run this in the stack's folder (with <code>sudo</code> on a server if you are not root):</p>
 <div class="cmd"><pre><code>docker compose up -d --force-recreate</code></pre></div>
 <p>To recreate only one app, add its name at the end, such as <code>qbittorrent</code>. Settings and media are kept, because they live in volumes and your media folder. Downloads pause until qBittorrent is back.</p>
+<h3>Playback is slow on a small server</h3>
+<p>Let the viewer's device do the decoding (<i>Direct Play</i>), so that the server only sends the file.</p>
+<ul>
+<li>Watch in an app such as Jellyfin Desktop on a computer, Jellyfin for Android TV, or Infuse on Apple devices. A web browser plays fewer formats, so the server converts more often.</li>
+<li>In the player, leave the quality on <b>Auto</b> or <b>Maximum</b>. A lower limit makes the server convert the video.</li>
+<li>To stop conversion altogether, open <b>Dashboard</b> → <b>Users</b>, pick the user and turn off <i>Allow video playback that requires transcoding</i>. Titles their device can't play then fail instead of slowing the server.</li>
+<li>Direct Play needs a connection faster than the file's bitrate. A two-hour film of 54 GB needs about 60 Mbps, and one of 8 GB about 9 Mbps.</li>
+<li>Avoid raw disc files (<code>.m2ts</code>) and REMUX releases. A 1080p <code>.mkv</code> or <code>.mp4</code> is much lighter.</li>
+</ul>
 <h3>A phone or TV can't reach Jellyfin</h3>
 <ul>
 <li>Check that the device is on the same Wi-Fi and that <code>LAN_IP</code> is still correct.</li>

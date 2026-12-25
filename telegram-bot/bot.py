@@ -1704,6 +1704,9 @@ class Monitor:
                 + service_links(up)
             )
             del state["starting"]
+            # The message above already lists these as running, so skip a recovery message for each.
+            for name in up.keys() - set(down):
+                state["alerts"].pop(f"service:{name}", None)
         self.alert(
             "service",
             {

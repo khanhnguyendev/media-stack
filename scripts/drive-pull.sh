@@ -38,8 +38,11 @@ done
 path=$kind/${path%/}
 
 video='*.{mkv,mp4,m4v,avi,mov,webm,ts,m2ts}'
-only=(--ignore-case --include "$video" --include '*.{srt,ass,ssa,sub,idx,sup,vtt}')
-[ -n "$(rclone lsf "$REMOTE/$path" --recursive --files-only --ignore-case --include "$video")" ] ||
+# Title, season and file: looking deeper takes minutes when other folders are mixed in.
+slashes=${path//[^\/]/}
+depth=(--max-depth $((3 - ${#slashes})))
+only=("${depth[@]}" --ignore-case --include "$video" --include '*.{srt,ass,ssa,sub,idx,sup,vtt}')
+[ -n "$(rclone lsf "$REMOTE/$path" --recursive --files-only "${depth[@]}" --ignore-case --include "$video")" ] ||
     fail "$path has no video on Drive yet. Wait for the upload to finish"
 
 need=$(rclone size "$REMOTE/$path" "${only[@]}" --json | sed -nE 's/.*"bytes": ?([0-9]+).*/\1/p')

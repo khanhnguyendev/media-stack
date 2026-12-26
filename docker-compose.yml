@@ -132,7 +132,8 @@ services:
       - 6881:6881/udp
     restart: unless-stopped
 
-  # Notifications and status commands. It only makes outgoing connections, so no ports.
+  # Notifications and status commands. The port is only used on a server with DRIVE_ONLY=yes: the
+  # "link" service of the PC that downloads for it reads what the server needs there.
   telegram-bot:
     profiles: ["telegram"]
     image: python:3.14-alpine
@@ -145,6 +146,8 @@ services:
       - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID:-}
       - TELEGRAM_ADMIN_IDS=${TELEGRAM_ADMIN_IDS:-}
       - DRIVE_FOLDER_ID=${DRIVE_FOLDER_ID:-}
+      - DRIVE_ONLY=${DRIVE_ONLY:-}
+      - SERVER_URL=${LINK_SSH:+http://link:5060}
       - LOW_DISK_GB=${LOW_DISK_GB:-50}
       - HEALTHCHECK_URL=${HEALTHCHECK_URL:-}
       - JELLYFIN_KEY=${JELLYFIN_KEY:-}
@@ -158,6 +161,8 @@ services:
       - ./telegram-bot:/app:ro
       - telegram-bot-state:/state
       - ${MEDIA_PATH:?Set MEDIA_PATH in .env}:/media:ro
+    ports:
+      - 127.0.0.1:5060:5060
     init: true
     restart: unless-stopped
 
@@ -179,6 +184,29 @@ services:
     volumes:
       - ./rclone/gdrive.json:/gdrive.json:ro
       - ${MEDIA_PATH:?Set MEDIA_PATH in .env}:/media
+    restart: unless-stopped
+
+  # On the PC that downloads for a server: an SSH tunnel to the server's bot. The key in link/ can
+  # do nothing else. scripts/allow-home.sh sets it up on the server.
+  link:
+    profiles: ["link"]
+    image: alpine/git:2.49.1
+    container_name: link
+    # Windows can't limit who reads the key file, and ssh insists on it, so use a copy.
+    entrypoint:
+      - sh
+      - -c
+      - >-
+        install -m 600 /link/id_ed25519 /tmp/key &&
+        exec ssh -N -L 0.0.0.0:5060:127.0.0.1:5060 -i /tmp/key -p "$$PORT"
+        -o UserKnownHostsFile=/link/known_hosts -o StrictHostKeyChecking=yes -o BatchMode=yes
+        -o ExitOnForwardFailure=yes -o ConnectTimeout=20 -o ServerAliveInterval=30 "$$TARGET"
+    environment:
+      - TARGET=${LINK_SSH:-}
+      - PORT=${VPS_SSH_PORT:-22}
+    volumes:
+      - ./link:/link:ro
+    init: true
     restart: unless-stopped
 
   # HTTPS for Jellyfin and Seerr on a server with a domain. scripts/setup-vps.sh writes caddy/Caddyfile.

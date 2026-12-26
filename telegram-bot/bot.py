@@ -2,8 +2,12 @@
 
 Admins can also create, approve and decline Seerr requests, start searches in Radarr,
 Sonarr and Bazarr, scan the Jellyfin library, pause or cancel downloads, limit the download
-speed, copy titles from Google Drive, and delete titles with their files. By itself the bot only starts that scan, after an
-import. Standard library only.
+speed, copy titles from Google Drive, and delete titles with their files. By itself the bot only
+starts that scan, after an import. Standard library only.
+
+Two servers can work together: one that people watch and request on (DRIVE_ONLY), and a PC that
+downloads for it (SERVER_URL). The PC then also fetches approved requests by itself, and deletes
+what an admin deleted on the server.
 """
 
 import json
@@ -17,6 +21,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from html import escape
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, urlencode
 
 TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
@@ -33,6 +38,11 @@ MEDIA_DIR = "/media"
 DRIVE_FOLDER_ID = os.environ.get("DRIVE_FOLDER_ID", "").strip()  # empty: /sync is not set up
 DRIVE_URL = "http://rclone:5572"
 STATE_FILE = "/state/state.json"
+# This server never downloads: another PC does, and titles arrive through Google Drive.
+DRIVE_ONLY = os.environ.get("DRIVE_ONLY", "").strip().lower() in ("yes", "true", "1")
+# Set on the PC that downloads: where the bot of a DRIVE_ONLY server can be reached.
+SERVER_URL = os.environ.get("SERVER_URL", "").strip()
+SERVER_PORT = 5060
 
 POLL_SECONDS = 30
 BOOT_GRACE = 180  # how long services get to come up before the start message is sent
@@ -47,6 +57,9 @@ MARKED_FAILED = "Manually marked as failed"  # Radarr's and Sonarr's reason for 
 WATCH_GAP = 3600  # a title counts as started again after this long without being played
 HEARTBEAT = 60  # seconds between pings to HEALTHCHECK_URL
 CONFIRM_WAIT = 300  # how long a button that deletes something stays valid
+DRIVE_CHECK = 180  # seconds between looks for requested titles on Drive
+SERVER_CHECK = 60  # seconds between looks at what the server needs
+FETCH_RETRY = 600  # how long to wait after a request could not be given to Radarr or Sonarr
 
 # name: (base URL, health path)
 SERVICES = {
@@ -61,6 +74,8 @@ SERVICES = {
 }
 # Published on the home network. docker-compose.yml limits the others to the server PC.
 LAN_SERVICES = ("Jellyfin", "Seerr")
+if DRIVE_ONLY:
+    del SERVICES["Prowlarr"], SERVICES["qBittorrent"]
 
 
 def log(*args):
@@ -341,6 +356,7 @@ def requested_by(info):
     except ServiceError as error:
         log(error)
         return "Unknown"
+    matches += [as_request(w) for w in WANTED if (w["kind"], w["tmdb"]) == (info["type"], info["tmdb"])]
     if info["type"] == "tv":
         wanted = set(info["seasons"])
         matches = [m for m in matches if wanted & {s["seasonNumber"] for s in m["seasons"]}]
@@ -348,6 +364,8 @@ def requested_by(info):
 
 
 def torrents():
+    if DRIVE_ONLY:
+        return []
     return api("qBittorrent", "/api/v2/torrents/info")
 
 
@@ -637,7 +655,7 @@ def cmd_status(_):
     def watching():
         return f"▶️ Watching now: {len(now_playing())}"
 
-    for part in (downloads, pending, watching):
+    for part in (pending, watching) if DRIVE_ONLY else (downloads, pending, watching):
         try:
             lines.append(part())
         except ServiceError as error:
@@ -817,6 +835,12 @@ CANCELLED = "Cancelled, not searching"
 RETRIED = set()  # IDs of requests searched again from Telegram, for the monitor to re-arm
 
 
+def is_open(request):
+    """Whether a request is approved and its title is not here yet."""
+    # 4: Seerr could not pass it on. That does not matter when another PC downloads it.
+    return request["status"] in ((2, 4) if DRIVE_ONLY else (2,)) and request["media"]["status"] != 5
+
+
 def search_problem(request, queued):
     """Why an approved request is not downloading, or None if nothing is wrong.
 
@@ -825,9 +849,13 @@ def search_problem(request, queued):
     two the Radarr or Sonarr commands that search again. "cancelled" also has monitor: the
     set_monitored() arguments needed first.
     """
-    if request["status"] != 2 or request["media"]["status"] == 5:
+    if not is_open(request):
         return None
     tmdb_id = request["media"]["tmdbId"]
+    if DRIVE_ONLY:
+        if request["type"] == "movie" and (managed("movie", tmdb_id) or {}).get("hasFile"):
+            return None
+        return {"kind": "waiting", "text": "Waiting to be copied from Google Drive", "commands": []}
     mine = [i for i in queued if i["type"] == request["type"] and i["tmdb"] == tmdb_id]
     if request["type"] == "movie":
         if mine:
@@ -892,7 +920,7 @@ def search_problem(request, queued):
 
 def request_progress(request, active, problem):
     """Where a request stands. active: (describe() result, torrent) for unfinished downloads."""
-    if request["status"] != 2:
+    if request["status"] != 2 and not is_open(request):
         return REQUEST_STATUS.get(request["status"], "?").capitalize()
     seasons = {s["seasonNumber"] for s in request.get("seasons") or []}
     parts = []
@@ -1118,6 +1146,43 @@ def largest():
     return text + "\n\nTap a number for details or to delete.", chunks(buttons, 5)
 
 
+def media_files(title):
+    """{path below the media folder: size} of everything in the folder of a Radarr or Sonarr title."""
+    folder = "/".join(title.get("path", "").rstrip("/").split("/")[-2:])
+    found = {}
+    if folder.count("/") == 1:
+        for place, _, names in os.walk(os.path.join(MEDIA_DIR, folder)):
+            for name in names:
+                path = os.path.join(place, name)
+                try:
+                    found[os.path.relpath(path, MEDIA_DIR).replace(os.sep, "/")] = os.path.getsize(path)
+                except OSError:
+                    pass  # it was just moved or deleted
+    return found
+
+
+def other_files(title):
+    """Names of files that do not belong to a movie or show, such as someone's own notes."""
+    usual = VIDEOS + SUBTITLES + (".nfo", ".jpg", ".jpeg", ".png", ".webp", ".ini", ".db")
+    return sorted(path.split("/")[-1] for path in media_files(title) if not path.lower().endswith(usual))
+
+
+def on_server(title, files):
+    """Whether every video of a title here is on the server too. files: from server_state()."""
+    videos = {path: num for path, num in media_files(title).items() if path.lower().endswith(VIDEOS)}
+    return bool(videos) and all(files.get(path) == num for path, num in videos.items())
+
+
+def server_copy(title):
+    try:
+        if on_server(title, server_state()["files"]):
+            return "☁️ The server has every video and keeps it"
+        return "⚠️ <b>The server does not have every video.</b> This may be the only copy"
+    except ServiceError as error:
+        log(error)
+        return "⚠️ <b>The server did not answer.</b> This may be the only copy"
+
+
 def delete_card(kind, tmdb_id):
     """Ask before deleting a title, or None when Radarr and Sonarr do not have it."""
     title = managed(kind, tmdb_id)
@@ -1129,10 +1194,19 @@ def delete_card(kind, tmdb_id):
         "",
         bold(f"{'🎬' if kind == 'movie' else '📺'} {titled(title['title'], title.get('year'))}"),
         f"💾 {size(disk_size(title))} on disk" + ("" if kind == "movie" else ", every season"),
-        f"🧲 {count} torrent{'' if count == 1 else 's'} in qBittorrent",
-        "",
-        "The files, their torrents and the request are deleted for everyone. This cannot be undone.",
     ]
+    if DRIVE_ONLY:
+        lines += ["🏠 The home PC deletes its copy too, when it is on"]
+    else:
+        lines += [f"🧲 {count} torrent{'' if count == 1 else 's'} in qBittorrent"]
+    if SERVER_URL:
+        lines.append(server_copy(title))
+    others = other_files(title)
+    if others:
+        lines.append(f"⚠️ {len(others)} other files in the folder are deleted too, such as {escape(others[0])}")
+    lines += ["", "The files, their torrents and the request are deleted for everyone. This cannot be undone."]
+    if SERVER_URL:
+        lines[-1] = "The files and their torrents are deleted on this PC only. This cannot be undone."
     target = f"{kind}:{tmdb_id}"
     buttons = [[("🗑 Yes, delete", f"erase:{target}:{int(time.time())}"), ("‹ Keep it", f"card:{target}")]]
     return "\n".join(lines), buttons
@@ -1170,9 +1244,14 @@ def delete_title(kind, tmdb_id, who):
             log(error)
             failed.append(label)
     name = f"{'🎬' if kind == 'movie' else '📺'} {titled(title['title'], title.get('year'))}"
+    if DRIVE_ONLY:
+        order = {"id": int(time.time() * 1000), "kind": kind, "tmdb": int(tmdb_id), "name": name, "who": who}
+        DELETED[:] = [*DELETED[-199:], order]
     details = [
         ("💾 Size", size(disk_size(title))),
         ("🧲 Torrents", len(hashes)),
+        ("🏠 Home PC", "Deletes its copy too, when it is on" if DRIVE_ONLY else None),
+        ("☁️ Server", "Not changed" if SERVER_URL else None),
         ("⚠️ Failed", ", ".join(failed)),
     ]
     return notice("🗑 TITLE DELETED", name, who, None, details)
@@ -1547,12 +1626,138 @@ def add_to_library(path):
     return None
 
 
+# --- A server and the PC that downloads for it --------------------------------
+
+DELETED = []  # on the server: what admins deleted, for the PC to delete too. Saved by the monitor.
+WANTED = []  # on the PC: the open requests on the server
+
+
+def server_needs():
+    """What the PC that downloads has to know about this server. Nothing secret."""
+    wanted = [
+        {
+            "id": request["id"],
+            "kind": request["type"],
+            "tmdb": request["media"]["tmdbId"],
+            "seasons": sorted(s["seasonNumber"] for s in request.get("seasons") or []),
+            "who": requester(request),
+        }
+        for request in requests(100)
+        if is_open(request)
+    ]
+    files = {}
+    for kind in DRIVE_KINDS:
+        for place, _, names in os.walk(os.path.join(MEDIA_DIR, kind)):
+            for name in names:
+                if name.lower().endswith(VIDEOS):
+                    path = os.path.join(place, name)
+                    files[os.path.relpath(path, MEDIA_DIR).replace(os.sep, "/")] = os.path.getsize(path)
+    return {"wanted": wanted, "files": files, "deleted": DELETED}
+
+
+class ServerHandler(BaseHTTPRequestHandler):
+    """Answers the PC that downloads. It can only read. docker-compose.yml keeps the port private."""
+
+    timeout = 30
+
+    def do_GET(self):
+        if self.path != "/state":
+            self.send_error(404)
+            return
+        try:
+            body = json.dumps(server_needs()).encode()
+        except Exception as error:
+            log("could not answer the home PC:", error)
+            self.send_error(503)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+def server_state():
+    try:
+        return json.loads(fetch(SERVER_URL + "/state", timeout=30))
+    except Exception as error:
+        raise ServiceError(f"Server: {error}") from error
+
+
+def as_request(wanted):
+    """A request on the server in the form Seerr uses, for the functions that expect one."""
+    return {
+        "id": wanted["id"],
+        "type": wanted["kind"],
+        "status": 2,
+        "media": {"tmdbId": wanted["tmdb"], "status": 3},
+        "seasons": [{"seasonNumber": n} for n in wanted["seasons"]],
+        "requestedBy": {"displayName": wanted["who"]},
+    }
+
+
+def fetch_title(wanted):
+    """Have Radarr or Sonarr download a request. Returns its name, or raises ServiceError."""
+    kind, tmdb_id = wanted["kind"], wanted["tmdb"]
+    app, route = ("Radarr", "movie") if kind == "movie" else ("Sonarr", "series")
+    title = managed(kind, tmdb_id)
+    known = bool(title)
+    if not known:
+        found = [t for t in api(app, f"/api/v3/{route}/lookup", term=f"tmdb:{tmdb_id}") if t.get("tmdbId") == tmdb_id]
+        if len(found) != 1:
+            raise ServiceError(f"{app} does not know this title")
+        profiles = api(app, "/api/v3/qualityprofile")
+        # A profile named "Server" can leave out what is too heavy to stream, such as Remux.
+        ranked = [p for name in ("Server", "HD-1080p") for p in profiles if p["name"] == name]
+        profile = (ranked or profiles)[0]
+        root = api(app, "/api/v3/rootfolder")[0]["path"]
+        title = found[0] | {"qualityProfileId": profile["id"], "rootFolderPath": root}
+    name = titled(title["title"], title.get("year"))
+    if known and kind == "movie" and title.get("hasFile"):
+        return name
+    title["monitored"] = True
+    seasons = []
+    if kind == "tv":
+        for season in title["seasons"]:
+            stats = season.get("statistics") or {}
+            complete = stats.get("episodeFileCount") and stats["episodeFileCount"] >= stats["totalEpisodeCount"]
+            if season["seasonNumber"] in wanted["seasons"]:
+                season["monitored"] = True
+                if not complete:
+                    seasons.append(season["seasonNumber"])
+            elif not known:
+                season["monitored"] = False
+    if known:
+        api(app, f"/api/v3/{route}/{title['id']}", body=title, method="PUT")
+        commands = [{"name": "SeasonSearch", "seriesId": title["id"], "seasonNumber": n} for n in seasons]
+        if kind == "movie":
+            commands = [{"name": "MoviesSearch", "movieIds": [title["id"]]}]
+        for command in commands:
+            api(app, "/api/v3/command", body=command)
+        return name
+    if kind == "movie":
+        title |= {"minimumAvailability": "released", "addOptions": {"searchForMovie": True}}
+    else:
+        title |= {"seasonFolder": True, "monitorNewItems": "none", "addOptions": {"searchForMissingEpisodes": True}}
+    api(app, f"/api/v3/{route}", body=title)
+    return name
+
+
 def cmd_health(_):
     lines = [f"{'🟢' if ok else '🔴'} {name}" for name, ok in check_services().items()]
     warnings = []
     for app, path in (("Radarr", "/api/v3"), ("Sonarr", "/api/v3"), ("Prowlarr", "/api/v1")):
+        if app not in SERVICES:
+            continue
         try:
-            warnings += [f"⚠️ {app}: {escape(w['message'][:200])}" for w in api(app, path + "/health")]
+            found = [w["message"] for w in api(app, path + "/health")]
+            if DRIVE_ONLY:
+                # Normal on a server that does not download.
+                found = [m for m in found if "download client" not in m.lower() and "indexer" not in m.lower()]
+            warnings += [f"⚠️ {app}: {escape(message[:200])}" for message in found]
         except ServiceError as error:
             warnings.append("⚠️ " + escape(str(error)))
     return "\n".join(lines) + ("\n\n" + rows(warnings) if warnings else "") + checked()
@@ -1577,6 +1782,8 @@ COMMANDS = {
     "health": (cmd_health, "Each service and its warnings"),
     "help": (cmd_help, "List of commands"),
 }
+if DRIVE_ONLY:
+    del COMMANDS["downloading"]
 
 
 def handle(message):
@@ -1873,6 +2080,12 @@ class Monitor:
         # The same object, so that a copy started from a button is saved with the state.
         COPIES.update(self.state.get("copies", {}))
         self.state["copies"] = COPIES
+        DELETED[:] = self.state.get("deleted", [])
+        self.state["deleted"] = DELETED
+        self.identified = {}  # folder on Drive -> TMDB ID
+        self.fetch_after = {}  # request on the server -> when to try again
+        self.next_drive_check = 0
+        self.next_server_check = 0
         self.next_search_check = 0
         self.next_heartbeat = 0
 
@@ -1927,6 +2140,8 @@ class Monitor:
             self.check_watching,
             self.check_disk,
             self.check_copies,
+            self.check_drive,
+            self.check_server,
         ):
             try:
                 step()
@@ -2185,7 +2400,7 @@ class Monitor:
     def check_searches(self):
         """Report approved requests that Radarr or Sonarr found no download for."""
         now = time.time()
-        if not RETRIED and now < self.next_search_check:
+        if DRIVE_ONLY or not RETRIED and now < self.next_search_check:
             return
         queued = [describe(group) for app in INCLUDES for group in arr_queue(app).values()]
         problems = {}
@@ -2308,6 +2523,154 @@ class Monitor:
             self.notify(notice("✅ COPIED FROM DRIVE", title, copy["who"], None, details), buttons)
             api("Jellyfin", "/Library/Refresh", body={})
 
+    def check_drive(self):
+        """On a server that does not download: offer to copy a requested title once it is on Drive."""
+        now = time.time()
+        if not DRIVE_ONLY or not DRIVE_FOLDER_ID or now < self.next_drive_check:
+            return
+        self.next_drive_check = now + DRIVE_CHECK
+        wanted = {(r["type"], r["media"]["tmdbId"]): requester(r) for r in requests(100) if is_open(r)}
+        seen, before = {}, self.state.get("drive", {})
+        for folder_id, folder in (drive_folders() if wanted else {}).items():
+            path, missing = folder["path"], not_copied(folder["files"])
+            if path.count("/") != 1 or folder_id in COPIES or not has_video(missing):
+                continue
+            place, name = path.split("/")
+            kind = "movie" if place == "movies" else "tv"
+            if path not in self.identified:
+                self.identified[path] = (identify(kind, name) or {}).get("tmdbId")
+            who = wanted.get((kind, self.identified[path]))
+            if not who:
+                continue
+            # Wait until two looks in a row find the same files, so that a season is offered as a whole.
+            entry = {"files": missing, "told": False}
+            if (before.get(folder_id) or {}).get("files") == missing:
+                entry = before[folder_id]
+                if not entry["told"]:
+                    entry["told"] = True
+                    videos = sum(p.lower().endswith(VIDEOS) for p in missing)
+                    details = [("📦 Size", f"{size(sum(missing.values()))}, {videos} video{'' if videos == 1 else 's'}")]
+                    if any(num > HEAVY_FILE for num in missing.values()):
+                        details.append(("⚠️ Warning", "Very large file. It may not play smoothly"))
+                    buttons = [[("☁️ Copy to the server", f"copy:{folder_id}")]]
+                    self.notify(notice("☁️ READY TO COPY", drive_title(path), who, None, details), buttons)
+            seen[folder_id] = entry
+        self.state["drive"] = seen
+
+    def check_server(self):
+        """On the PC that downloads: do what the server needs."""
+        now = time.time()
+        if not SERVER_URL or now < self.next_server_check:
+            return
+        self.next_server_check = now + SERVER_CHECK
+        try:
+            needs = server_state()
+        except ServiceError as error:
+            log(error)
+            details = [("📊 Status", "Requests from the server are not fetched"), ("⚠️ Problem", str(error)[:200])]
+            down = ("🔌 SERVER NOT REACHABLE", "☁️ Server", "System", details, "🔌 SERVER REACHABLE AGAIN")
+            self.alert("link", {"server": down}, after=900)
+            return
+        self.alert("link", {}, after=900)
+        # Before the requests, because a deleted title may have been requested again.
+        self.follow_deletions(needs["deleted"])
+        WANTED[:] = needs["wanted"]
+        self.fetch_wanted(now)
+        self.offer_cleanup(needs["files"])
+
+    def follow_deletions(self, orders):
+        last = self.state.get("last_deletion")
+        if last is None:
+            # Whatever was deleted before this PC was connected is not its business.
+            self.state["last_deletion"] = max([o["id"] for o in orders], default=0)
+            return
+        for order in sorted(orders, key=lambda o: o["id"]):
+            if order["id"] <= last:
+                continue
+            title = managed(order["kind"], order["tmdb"])
+            others = other_files(title) if title else []
+            if others:
+                details = [
+                    ("📁 Other files in the folder", f"{len(others)}, such as {others[0]}"),
+                    ("🔎 Next", "Move them away if you need them, then delete the title here"),
+                ]
+                buttons = [[("🗑 Delete on this PC", f"delete:{order['kind']}:{order['tmdb']}")]]
+                text = notice("🏠 NOT DELETED ON THIS PC YET", order["name"], order["who"], None, details)
+                self.notify(text, buttons)
+            elif title:
+                log("delete", order["kind"], order["tmdb"], "because the server did")
+                self.notify(delete_title(order["kind"], order["tmdb"], order["who"]))
+            else:
+                self.notify(notice("🏠 NOTHING TO DELETE ON THIS PC", order["name"], order["who"], None))
+            self.state["last_deletion"] = order["id"]
+
+    def fetch_wanted(self, now):
+        """Start a download for each new request, once: a title deleted here later stays deleted."""
+        fetched = self.state.setdefault("fetched", [])
+        failed = self.state.setdefault("not_fetched", {})
+        for wanted in WANTED:
+            key = str(wanted["id"])
+            if wanted["id"] in fetched or now < self.fetch_after.get(key, 0):
+                continue
+            icon = "🎬" if wanted["kind"] == "movie" else "📺"
+            try:
+                name = fetch_title(wanted)
+            except ServiceError as error:
+                log(error)
+                self.fetch_after[key] = now + FETCH_RETRY
+                failed[key] = [f"{icon} TMDB {wanted['tmdb']}", wanted["who"], str(error)[:300]]
+                continue
+            fetched.append(wanted["id"])
+            seasons = ", ".join(map(str, wanted["seasons"])) or None
+            details = [("📌 Seasons", seasons), ("🔎 Next", "Radarr or Sonarr looks for a download")]
+            self.notify(notice("🏠 REQUEST FROM THE SERVER", f"{icon} {name}", wanted["who"], None, details))
+        still = {str(w["id"]) for w in WANTED if w["id"] not in fetched}
+        self.state["not_fetched"] = failed = {k: v for k, v in failed.items() if k in still}
+        problems = {
+            key: ("⚠️ REQUEST NOT FETCHED", title, who, [("⚠️ Problem", text), ("🔎 Next", "Trying again")], None)
+            for key, (title, who, text) in failed.items()
+        }
+        self.alert("fetch", problems, after=0)
+
+        queued = [describe(group) for app in INCLUDES for group in arr_queue(app).values()]
+        missing = {}
+        for wanted in WANTED:
+            if wanted["id"] not in fetched:
+                continue
+            problem = search_problem(as_request(wanted), queued)
+            if problem and problem["kind"] == "missing":
+                title = managed(wanted["kind"], wanted["tmdb"])
+                name = f"{'🎬' if wanted['kind'] == 'movie' else '📺'} {titled(title['title'], title.get('year'))}"
+                app = "Radarr" if wanted["kind"] == "movie" else "Sonarr"
+                details = [
+                    ("📊 Status", problem["text"]),
+                    ("🔧 Fix", f"{app} on this PC > open the title > Interactive Search shows why"),
+                ]
+                missing[str(wanted["id"])] = ("🔍 NO DOWNLOAD FOUND", name, wanted["who"], details, None)
+        self.alert("wanted", missing, after=SEARCH_WAIT)
+
+    def offer_cleanup(self, files):
+        """Say once when the server has everything of a title, so it can be deleted here."""
+        offered = self.state.setdefault("offered", {})
+        present = {}
+        for app, route, kind in (("Radarr", "movie", "movie"), ("Sonarr", "series", "tv")):
+            for title in api(app, f"/api/v3/{route}"):
+                if not title.get("tmdbId") or not on_server(title, files):
+                    continue
+                key = f"{kind}:{title['tmdbId']}"
+                present[key] = len([p for p in media_files(title) if p.lower().endswith(VIDEOS)])
+                if offered.get(key) == present[key]:
+                    continue
+                hashes = set(title_torrents(kind, title))
+                if any(t["progress"] < 1 for t in torrents() if t["hash"] in hashes):
+                    del present[key]
+                    continue
+                name = f"{'🎬' if kind == 'movie' else '📺'} {titled(title['title'], title.get('year'))}"
+                details = [("📦 Size here", size(disk_size(title))), ("☁️ Server", "Has every video and keeps it")]
+                buttons = [[("🗑 Delete on this PC", f"delete:{key}")]]
+                self.notify(notice("✅ THE SERVER HAS THIS", name, "System", None, details), buttons)
+        self.state["offered"] = present
+
     def heartbeat(self):
         if not HEALTHCHECK_URL or time.time() < self.next_heartbeat:
             return
@@ -2339,6 +2702,9 @@ if __name__ == "__main__":
         raise SystemExit("Set TELEGRAM_TOKEN in .env")
     if CHAT_IDS:
         threading.Thread(target=Monitor().run, daemon=True).start()
+        if DRIVE_ONLY:
+            server = ThreadingHTTPServer(("", SERVER_PORT), ServerHandler)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
     else:
         log("TELEGRAM_CHAT_ID is empty: send /start to the bot to get your chat ID")
     listen()

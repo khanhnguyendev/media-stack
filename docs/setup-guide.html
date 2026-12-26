@@ -421,7 +421,7 @@ git clone &lt;your-repo-url&gt; media-stack &amp;&amp; cd media-stack</code></pr
 <p>The Prowlarr and Bazarr scripts are written in PowerShell, so the setup script runs them in PowerShell's container. To run one yourself, for example with other indexers or languages, add its options at the end:</p>
 <div class="cmd"><pre><code>sudo docker run --rm --network host -v "$PWD:/stack:ro" mcr.microsoft.com/powershell pwsh -File /stack/scripts/add-prowlarr-indexers.ps1 -BaseUrl http://127.0.0.1:9696
 sudo docker run --rm --network host -v "$PWD:/stack:ro" mcr.microsoft.com/powershell pwsh -File /stack/scripts/setup-bazarr.ps1 -BaseUrl http://127.0.0.1:6767</code></pre></div>
-<h3>Copy titles from Google Drive</h3>
+<h3 id="drive">Copy titles from Google Drive</h3>
 <p>If you keep films on Google Drive, the Telegram bot can copy them to the server. On Drive, make one folder that holds <code>movies</code> and <code>tvshows</code>, with a folder per title inside, such as <code>movies/Example Movie (2020)</code> or <code>tvshows/Example Show/Season 01</code>.</p>
 <ol>
 <li>Create a service account, an account for the server that sees only what you share with it. In the <a href="https://console.cloud.google.com/projectcreate">Google Cloud console</a>, create a project and enable the <a href="https://console.cloud.google.com/apis/library/drive.googleapis.com">Google Drive API</a>. Under <a href="https://console.cloud.google.com/iam-admin/serviceaccounts">Service accounts</a>, create an account without any role. Open it, then choose <b>Keys</b> → <b>Add key</b> → <b>Create new key</b> → <b>JSON</b>.</li>
@@ -436,6 +436,39 @@ sudo docker run --rm --network host -v "$PWD:/stack:ro" mcr.microsoft.com/powers
 <p>While it copies, <code>/sync</code> shows the speed and each file being copied. Tap <b>Refresh</b> for new numbers. The bot tells you when the copy is done and has Jellyfin scan. Only videos and subtitles are copied, nothing is deleted on Drive, and a copy that is interrupted by a restart goes on by itself. The bot also adds the title to Radarr or Sonarr without monitoring it, so that <code>/library</code> can delete it and Bazarr finds subtitles. For that the folder name needs the year, or an ID such as <code>[tmdbid-425]</code>. A title without a video is still uploading to Drive. Only admins can start a copy.</p>
 <p>Without the bot, install <a href="https://rclone.org/downloads/">rclone</a> on the server and run <code>sudo ./scripts/drive-pull.sh "&lt;folder link&gt;"</code>, which uses the same settings.</p>
 <p>To take the access away, stop sharing the folder with the service account, or delete its key in the Google Cloud console.</p>
+<h3 id="home-downloads">Download at home for a server</h3>
+<p>If your VPS can't use torrents, a PC at home that also runs this stack can download for it. People request and watch on the server. The PC fetches each approved request, Google Drive carries the files over, and you copy them to the server with one tap.</p>
+<ol>
+<li>Set up <a href="#drive">Copy titles from Google Drive</a> on the server. On the PC, have Google Drive for desktop sync the <code>movies</code> and <code>tvshows</code> folders. Each of the two needs its own Telegram bot, with its own token.</li>
+<li>On the server, add <code>DRIVE_ONLY=yes</code> to <code>.env</code>. The bot then stops expecting qBittorrent and Prowlarr. To switch them off, stop them with <code>sudo docker compose stop qbittorrent prowlarr</code> and save this as <code>docker-compose.override.yml</code>, so that they stay off:</li>
+</ol>
+<div class="cmd"><pre><code>services:
+  qbittorrent:
+    profiles: !override ["torrents"]
+  prowlarr:
+    profiles: !override ["torrents"]</code></pre></div>
+<ol start="3">
+<li>In the server's Seerr, open <i>Settings &gt; Services</i>, edit Radarr and Sonarr, and turn off <b>Enable Automatic Search</b>. In the server's Radarr and Sonarr, disable the download client. Then run <code>sudo docker compose up -d</code>.</li>
+<li>On the PC, create a key in the stack's folder. The second command saves the server's identity; use your server's address and SSH port:</li>
+</ol>
+<div class="cmd"><pre><code>mkdir link
+ssh-keygen -t ed25519 -f link/id_ed25519
+ssh-keyscan -p 22 203.0.113.10 &gt; link/known_hosts</code></pre></div>
+<p>Press Enter twice when <code>ssh-keygen</code> asks for a passphrase. In PowerShell, <code>&gt;</code> can save the file in a format that SSH can't read, so run the last command in Command Prompt.</p>
+<ol start="5">
+<li>On the server, run <code>sudo ./scripts/allow-home.sh "&lt;content of link/id_ed25519.pub&gt;"</code>. This key can only read what the bot tells the PC. It can't open a shell or reach the other apps.</li>
+<li>In the PC's <code>.env</code>, set <code>LINK_SSH=medialink@&lt;server-ip&gt;</code> and <code>VPS_SSH_PORT</code>, and add <code>link</code> to <code>COMPOSE_PROFILES</code>. Then run <code>docker compose up -d</code>.</li>
+<li>In the PC's Sonarr, open <i>Settings &gt; Media Management</i> and set <b>Series Folder Format</b> to <code>{Series TitleYear} [tmdbid-{TmdbId}]</code>, so that the server recognizes new shows.</li>
+<li>Optional: in the PC's Radarr, create a quality profile named <code>Server</code>. The bot uses it for the server's requests, so you can leave out Remux releases that are too heavy to stream. Without it, the bot uses <code>HD-1080p</code>.</li>
+</ol>
+<p>From then on:</p>
+<ul>
+<li>Approve a request on the server. Within a minute the PC's bot says <b>REQUEST FROM THE SERVER</b> and the download starts. If the PC is off, the request waits.</li>
+<li>When the title is on Drive, the server's bot says <b>READY TO COPY</b>. Nothing is copied until you tap <b>Copy to the server</b>.</li>
+<li>When the server has every video, the PC's bot says <b>THE SERVER HAS THIS</b> with a button that deletes the title on the PC only, including its torrent.</li>
+<li>Deleting a title with the server's bot deletes it on the PC too. If the folder on the PC holds files of your own, such as notes, the PC's bot asks first.</li>
+</ul>
+<div class="note warn"><b>Google Drive for desktop syncs both ways.</b> Deleting a title on the PC also deletes it on Drive, and deleting or moving a folder on Drive deletes its files on the PC, even while they are still uploading. After you clean up the PC, the server has the only copy.</div>
 <h3>Allow torrent traffic</h3>
 <div class="note warn"><b>Check your provider's terms.</b> Many VPS providers forbid torrents and suspend servers that use them. No firewall setting changes that, so choose a provider whose terms allow BitTorrent. A VPS also has no home router to hide behind: its IP is visible to every peer.</div>
 <p>qBittorrent accepts connections from peers on port <code>6881</code>, both TCP and UDP. The setup script opens it in <code>ufw</code> if <code>ufw</code> is active. If the server says <code>ufw: command not found</code>, it isn't installed and there is nothing to open there.Many providers also have their own firewall in the control panel (called a security group, security list or cloud firewall). If yours does, add these inbound rules there:</p>

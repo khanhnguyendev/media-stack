@@ -170,6 +170,8 @@ The bot runs on the same PC, so it cannot warn you while the PC is off. It repor
 
 To be told while the server is off, create a check at [healthchecks.io](https://healthchecks.io) (free) with a period of 5 minutes and a grace time of 10 minutes, and connect its Telegram integration. Put the check's ping URL in `HEALTHCHECK_URL` and run `docker compose up -d`. The bot pings it every minute while it runs. The [setup guide](docs/setup-guide.html) has the steps.
 
+If a server can't use torrents, a PC at home can download for it: it fetches the requests approved on the server, and you copy the finished titles over through Google Drive with one tap. See "Download at home for a server" in `docs/setup-guide.html`.
+
 After editing `telegram-bot/bot.py`, run the tests and restart the bot. The tests use made-up data and don't contact any service.
 
 ```powershell

@@ -50,17 +50,17 @@ class FakeServices:
             raise bot.ServiceError(f"{service}: broken")
         if method != "GET":
             self.calls.append((service, method, path, form if body is None else body, params))
-            return self.change(service, path, form, params)
+            return self.change(service, path, form, params, method)
         return self.read(service, path, params)
 
-    def change(self, service, path, form, params):
+    def change(self, service, path, form, params, method):
         if path == "/api/v2/transfer/setDownloadLimit":
             self.limit = form["limit"]
         if path in ("/api/v2/torrents/stop", "/api/v2/torrents/start"):
             for torrent in self.torrents:
                 if torrent["hash"] == form["hashes"]:
                     torrent["state"] = "stoppedDL" if path.endswith("stop") else "downloading"
-        if path.startswith("/api/v3/movie/") and path.split("/")[-1].isdigit():
+        if method == "DELETE" and path.startswith("/api/v3/movie/") and path.split("/")[-1].isdigit():
             self.movies = []
 
     def read(self, service, path, params):
@@ -193,6 +193,10 @@ class BotTest(unittest.TestCase):
             GENRES={},
             RETRIED=set(),
             COPIES={},
+            DELETED=[],
+            WANTED=[],
+            DRIVE_ONLY=False,
+            SERVER_URL="",
             DRIVE_FOLDER_ID="root",
             drive=self.fake.drive,
         )
@@ -650,6 +654,239 @@ class DriveTest(BotTest):
         self.patch(DISK_RESERVE=10**18)
         self.assertIn("Not enough space", self.press("copy:" + self.FILM_ID))
         self.assertEqual(self.fake.copied, [])
+
+
+class LinkTest(BotTest):
+    """A server that does not download, and the PC that downloads for it."""
+
+    FILM = "movies/Example Movie (2020)"
+
+    def setUp(self):
+        super().setUp()
+        self.film = {"id": 5, "sizeOnDisk": 1000, "path": "/downloads/" + self.FILM, "hasFile": True, **MOVIE}
+        self.needs = {"wanted": [], "files": {}, "deleted": []}
+        self.monitor = bot.Monitor()
+
+    def write(self, path, num):
+        path = os.path.join(self.folder.name, path)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as file:
+            file.write(b"x" * num)
+
+    def sent(self):
+        texts = [text for chat, text, *_ in self.monitor.state["outbox"] if chat == "1"]
+        self.monitor.state["outbox"].clear()
+        return texts
+
+    def look(self):
+        """What the PC says after it looked at the server once."""
+        self.patch(SERVER_URL="http://link", server_state=lambda: json.loads(json.dumps(self.needs)))
+        self.monitor.next_server_check = 0
+        self.monitor.check_server()
+        return self.sent()
+
+    def want(self, **changes):
+        self.needs["wanted"] = [{"id": 11, "kind": "movie", "tmdb": 100, "seasons": [], "who": "Alex"} | changes]
+
+    def order(self, number=2):
+        self.needs["deleted"].append(
+            {"id": number, "kind": "movie", "tmdb": 100, "name": "🎬 Example Movie (2020)", "who": "Alex"}
+        )
+
+    def test_server_never_uses_qbittorrent(self):
+        self.patch(DRIVE_ONLY=True)
+        self.fake.broken = {("qBittorrent", "GET")}
+        self.fake.requests = [seerr_request(status=4)]
+        self.command("/requests")
+        self.assertIn("Waiting to be copied from Google Drive", self.last()["text"])
+        self.command("/status")
+        self.assertNotIn("Downloading", self.last()["text"])
+        self.monitor.poll()
+        self.sent()  # the start message
+        self.monitor.poll()
+        self.assertEqual(self.sent(), [])
+
+    def test_server_tells_what_it_needs(self):
+        self.patch(DRIVE_ONLY=True)
+        done = {"tmdbId": 101, "status": 5}
+        self.fake.requests = [
+            seerr_request(), seerr_request(id=12, status=1), seerr_request(id=13, status=3), seerr_request(id=14, media=done),
+            seerr_request(id=15, status=4, type="tv", seasons=[{"seasonNumber": 2}]),
+        ]  # fmt: skip
+        self.write(self.FILM + "/film.mkv", 1000)
+        self.write(self.FILM + "/film.srt", 10)
+        needs = bot.server_needs()
+        self.assertEqual([(w["id"], w["seasons"], w["who"]) for w in needs["wanted"]], [(11, [], "Alex"), (15, [2], "Alex")])
+        self.assertEqual(needs["files"], {self.FILM + "/film.mkv": 1000})
+
+    def test_server_only_answers_its_one_address(self):
+        self.patch(server_needs=lambda: self.needs)
+        server = bot.ThreadingHTTPServer(("127.0.0.1", 0), bot.ServerHandler)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        bot.threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+        address = f"http://127.0.0.1:{server.server_port}"
+        with urllib.request.urlopen(address + "/state", timeout=5) as response:
+            self.assertEqual(json.load(response), self.needs)
+        for path, body in (("/", None), ("/../state.json", None), ("/state", b"{}")):
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                urllib.request.urlopen(address + path, data=body, timeout=5)
+            caught.exception.close()
+
+    def test_copy_is_offered_but_never_started(self):
+        self.patch(DRIVE_ONLY=True)
+        self.fake.drive_items = [drive_item("movies"), drive_item(self.FILM), drive_item(self.FILM + "/film.mkv", 1000)]
+        self.fake.drive_items += [drive_item("movies/Other (2021)"), drive_item("movies/Other (2021)/other.mkv", 9)]
+        self.fake.lookup = [MOVIE]
+
+        def look():
+            self.monitor.next_drive_check = 0
+            self.monitor.check_drive()
+            return self.sent()
+
+        self.assertEqual(look() + look(), [])  # nobody asked for it
+        self.fake.requests = [seerr_request()]
+        self.assertEqual(look(), [])  # may still be uploading
+        (text,) = look()
+        self.assertIn("READY TO COPY", text)
+        self.assertIn("Alex", text)
+        self.assertEqual(look(), [])
+        self.assertEqual(self.fake.copied, [])
+        self.fake.drive_items.append(drive_item(self.FILM + "/extra.mkv", 5))
+        self.assertEqual(look(), [])
+        self.assertIn("2 videos", look()[0])
+
+    def test_pc_fetches_a_request_once(self):
+        self.want()
+        self.fake.lookup = [MOVIE]
+        (text,) = self.look()
+        self.assertIn("REQUEST FROM THE SERVER", text)
+        ((_, _, path, body, _),) = self.fake.calls
+        self.assertEqual(path, "/api/v3/movie")
+        self.assertTrue(body["monitored"] and body["addOptions"]["searchForMovie"])
+        self.assertEqual((body["rootFolderPath"], body["qualityProfileId"]), ("/downloads/movies", 4))
+        # Deleted on the PC while the request is still open: it is not downloaded again.
+        self.monitor.save()
+        self.monitor = bot.Monitor()
+        self.assertEqual(self.look(), [])
+        self.assertEqual(len(self.fake.calls), 1)
+        self.assertEqual(bot.requested_by({"tmdb": 100, "type": "movie"}), "Alex")
+
+    def test_pc_fetches_only_the_requested_season(self):
+        self.want(kind="tv", tmdb=200, seasons=[2])
+        seasons = [{"seasonNumber": n, "monitored": True} for n in (0, 1, 2)]
+        self.fake.lookup = [SERIES | {"seasons": seasons}]
+        self.look()
+        body = self.fake.calls[0][3]
+        self.assertEqual([s["monitored"] for s in body["seasons"]], [False, False, True])
+        self.assertEqual(body["monitorNewItems"], "none")
+        # A season of a show the PC already has.
+        self.fake.calls.clear()
+        have = {"episodeFileCount": 10, "totalEpisodeCount": 10}
+        seasons = [{"seasonNumber": 1, "monitored": True, "statistics": have}, {"seasonNumber": 2, "monitored": False}]
+        self.fake.series = [{"id": 6, "seasons": seasons, **SERIES}]
+        self.want(id=12, kind="tv", tmdb=200, seasons=[1, 2])
+        self.look()
+        self.assertEqual([c[2] for c in self.fake.calls], ["/api/v3/series/6", "/api/v3/command"])
+        self.assertEqual(self.fake.calls[1][3]["seasonNumber"], 2)
+
+    def test_pc_reports_a_request_it_cannot_fetch_once(self):
+        self.want()
+        (text,) = self.look()
+        self.assertIn("does not know this title", text)
+        self.assertEqual(self.look(), [])
+        self.fake.lookup = [MOVIE]
+        self.monitor.fetch_after.clear()
+        self.assertIn("REQUEST FROM THE SERVER", self.look()[0])
+
+    def test_pc_reports_when_nothing_is_found(self):
+        self.patch(SEARCH_WAIT=0)
+        self.want()
+        self.fake.movies = [self.film | {"hasFile": False, "monitored": True, "isAvailable": True}]
+        self.assertIn("NO DOWNLOAD FOUND", self.look()[1])
+
+    def test_pc_offers_to_delete_what_the_server_has(self):
+        self.fake.movies = [self.film]
+        self.write(self.FILM + "/film.mkv", 1000)
+        self.needs["files"] = {self.FILM + "/film.mkv": 999}
+        self.assertEqual(self.look(), [])
+        self.needs["files"] = {self.FILM + "/film.mkv": 1000}
+        self.assertIn("THE SERVER HAS THIS", self.look()[0])
+        self.assertEqual(self.look(), [])
+        self.assertEqual(self.fake.calls, [])
+        self.press("delete:movie:100")
+        self.assertIn("has every video", self.last()["text"])
+        self.assertIn("on this PC only", self.last()["text"])
+        self.needs["files"] = {}
+        self.press("delete:movie:100")
+        self.assertIn("may be the only copy", self.last()["text"])
+
+    def test_deleting_on_the_server_deletes_on_the_pc(self):
+        self.patch(DRIVE_ONLY=True)
+        self.fake.movies = [self.film]
+        self.press("delete:movie:100")
+        self.assertIn("home PC deletes its copy", self.last()["text"])
+        self.assertEqual(bot.DELETED, [])
+        self.press(self.button("Yes, delete"))
+        self.monitor.save()
+        bot.Monitor()
+        ((kind, tmdb),) = [(o["kind"], o["tmdb"]) for o in bot.DELETED]
+
+        self.patch(DRIVE_ONLY=False)
+        self.fake.movies = [self.film]
+        self.assertEqual(self.look(), [])  # the first look only remembers where it starts
+        self.needs["deleted"] = [{"id": 1, "kind": kind, "tmdb": tmdb, "name": "x", "who": "Alex"}]
+        self.assertIn("TITLE DELETED", self.look()[0])
+        self.assertEqual(self.fake.movies, [])
+        self.fake.movies = [self.film]
+        self.assertEqual(self.look(), [])
+        self.order()
+        self.fake.movies = []
+        self.assertIn("NOTHING TO DELETE", self.look()[0])
+
+    def test_old_deletions_are_not_repeated(self):
+        self.fake.movies = [self.film]
+        self.order()
+        self.assertEqual(self.look(), [])
+        self.assertEqual(self.fake.calls, [])
+
+    def test_failed_deletion_is_tried_again(self):
+        self.look()
+        self.order()
+        self.fake.movies = [self.film]
+        self.fake.broken = {("Radarr", "DELETE")}
+        with self.assertRaises(bot.ServiceError):
+            self.look()
+        self.fake.broken = set()
+        self.assertIn("TITLE DELETED", self.look()[0])
+
+    def test_own_files_are_not_deleted_without_asking(self):
+        self.look()
+        self.fake.movies = [self.film]
+        self.write(self.FILM + "/film.mkv", 1000)
+        self.write(self.FILM + "/desktop.ini", 1)
+        self.write(self.FILM + "/work/notes.md", 1)
+        self.order()
+        (text,) = self.look()
+        self.assertIn("NOT DELETED", text)
+        self.assertIn("notes.md", text)
+        self.assertEqual(self.fake.calls, [])
+        self.press("delete:movie:100")
+        self.assertIn("1 other files", self.last()["text"])
+
+    def test_nothing_is_deleted_when_the_server_is_empty_or_off(self):
+        self.look()
+        self.fake.movies = [self.film]
+        self.assertEqual(self.look(), [])
+        self.patch(SERVER_URL="http://link", server_state=mock.Mock(side_effect=bot.ServiceError("Server: off")))
+        self.monitor.next_server_check = 0
+        self.monitor.check_server()
+        self.assertEqual(self.sent(), [])
+        self.monitor.state["alerts"]["link:server"]["since"] -= 1000
+        self.monitor.next_server_check = 0
+        self.monitor.check_server()
+        self.assertIn("SERVER NOT REACHABLE", self.sent()[0])
+        self.assertEqual(self.fake.calls, [])
 
 
 class MonitorTest(BotTest):

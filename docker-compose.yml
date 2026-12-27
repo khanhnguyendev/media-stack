@@ -181,6 +181,7 @@ services:
       - RCLONE_CONFIG_GDRIVE_SCOPE=drive.readonly
       - RCLONE_CONFIG_GDRIVE_SERVICE_ACCOUNT_FILE=/gdrive.json
       - RCLONE_CONFIG_GDRIVE_ROOT_FOLDER_ID=${DRIVE_FOLDER_ID:-}
+      - RCLONE_CONFIG_GDRIVE_SHARED_WITH_ME=${DRIVE_SHARED_WITH_ME:-false}
     volumes:
       - ./rclone/gdrive.json:/gdrive.json:ro
       - ${MEDIA_PATH:?Set MEDIA_PATH in .env}:/media

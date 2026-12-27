@@ -1,0 +1,8 @@
+# For a server that gets every title from Google Drive: leaves out qBittorrent and Prowlarr.
+# To use it, set COMPOSE_FILE and DRIVE_ONLY in .env. See "Download at home for a server" in docs/setup-guide.html.
+
+services:
+  qbittorrent:
+    profiles: !override ["torrents"]
+  prowlarr:
+    profiles: !override ["torrents"]

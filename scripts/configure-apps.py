@@ -161,8 +161,9 @@ def setup_jellyfin():
     jellyfin = Client("http://127.0.0.1:8096", {"Authorization": JELLYFIN_AUTH})
     info = wait_for("Jellyfin", lambda: jellyfin.get("/System/Info/Public"))
     if not info.get("StartupWizardCompleted"):
+        # On the first start, the rest of the API comes up later than the address above.
+        wait_for("Jellyfin's setup", lambda: jellyfin.get("/Startup/User") is not None)
         jellyfin.post("/Startup/Configuration", {"UICulture": "en-US", "MetadataCountryCode": "US", "PreferredMetadataLanguage": "en"})
-        jellyfin.get("/Startup/User")
         jellyfin.post("/Startup/User", {"Name": USER, "Password": PASSWORD})
         jellyfin.post("/Startup/RemoteAccess", {"EnableRemoteAccess": True, "EnableAutomaticPortMapping": False})
         jellyfin.post("/Startup/Complete")
@@ -227,6 +228,9 @@ def setup_qbittorrent():
     preferences = {"web_ui_username": USER, "web_ui_password": PASSWORD}
     if first_time:
         preferences["save_path"] = "/downloads/torrents"
+    if "docker-compose.vpn.yml" in ENV.get("COMPOSE_FILE", ""):
+        # Lets gluetun/qbittorrent-port.sh set the VPN's port. Only the two of them share localhost.
+        preferences["bypass_local_auth"] = True
     qbit.post("/api/v2/app/setPreferences", form={"json": json.dumps(preferences)}, raw=True)
     log(f"qBittorrent: login set to '{USER}'" + (", saving to /downloads/torrents" if first_time else ""))
 
@@ -277,7 +281,7 @@ def setup_arr(app, service, port, key, folder, category_field):
         client.post("/rootfolder", {"path": folder})
         log(f"{app}: added the root folder {folder}")
 
-    if not any(item.get("implementation") == "QBittorrent" for item in client.get("/downloadclient")):
+    if not DRIVE_ONLY and not any(item.get("implementation") == "QBittorrent" for item in client.get("/downloadclient")):
         schema = next(item for item in client.get("/downloadclient/schema") if item.get("implementation") == "QBittorrent")
         schema.update(name="qBittorrent", enable=True)
         values = {"host": "qbittorrent", "port": 5080, "username": USER, "password": PASSWORD, category_field: service}
@@ -311,15 +315,19 @@ def setup_seerr():
     initialized = status.get("initialized")
 
     if not initialized:
-        seerr.post("/auth/jellyfin", {
-            "username": USER, "password": PASSWORD, "hostname": "jellyfin", "port": 8096,
-            "useSsl": False, "urlBase": "", "email": EMAIL, "serverType": 2,
-        })
+        try:
+            seerr.post("/auth/jellyfin", {
+                "username": USER, "password": PASSWORD, "hostname": "jellyfin", "port": 8096,
+                "useSsl": False, "urlBase": "", "email": EMAIL, "serverType": 2,
+            })
+        except SetupError:
+            # An earlier run already connected Jellyfin but stopped before the end of the wizard.
+            seerr.post("/auth/jellyfin", {"username": USER, "password": PASSWORD, "email": EMAIL})
         log("Seerr: signed in with Jellyfin")
-        libraries = seerr.get("/settings/jellyfin/library?sync=true") or []
-        ids = ",".join(str(library["id"]) for library in libraries)
-        if ids:
-            seerr.get(f"/settings/jellyfin/library?enable={urllib.parse.quote(ids)}")
+        libraries = seerr.post("/settings/jellyfin/library/sync") or []
+        for library in libraries:
+            seerr.put(f"/settings/jellyfin/library/{urllib.parse.quote(str(library['id']), safe='')}", {"enabled": True})
+        if libraries:
             log(f"Seerr: turned on {len(libraries)} libraries")
     elif ENV.get("SEERR_KEY"):
         seerr.headers["X-Api-Key"] = ENV["SEERR_KEY"]
@@ -344,7 +352,7 @@ def setup_seerr():
         seerr.post(f"/settings/{kind}", {
             **connection, "name": name, "activeProfileId": profile["id"], "activeProfileName": profile["name"],
             "activeDirectory": folder, "is4k": False, "isDefault": True, "syncEnabled": True,
-            "preventSearch": False, "externalUrl": f"http://localhost:{port}", "tags": [], **extra,
+            "preventSearch": DRIVE_ONLY, "externalUrl": f"http://localhost:{port}", "tags": [], **extra,
         })
         log(f"Seerr: connected {name} ({profile['name']}, {folder})")
 
@@ -363,10 +371,11 @@ def setup_seerr():
 
 # --- Main --------------------------------------------------------------------
 def main():
-    global ENV, USER, PASSWORD, EMAIL
+    global ENV, USER, PASSWORD, EMAIL, DRIVE_ONLY
     if not ENV_PATH.exists():
         sys.exit(f"No .env at {ENV_PATH}. Run scripts/setup-vps.sh first.")
     ENV = read_env()
+    DRIVE_ONLY = ENV.get("DRIVE_ONLY", "").strip().lower() in ("yes", "true", "1")
 
     if not ENV.get("ADMIN_USERNAME"):
         set_env("ADMIN_USERNAME", "admin")
@@ -382,7 +391,8 @@ def main():
         def keys():
             ensure_key("RADARR_KEY", arr_key("radarr"))
             ensure_key("SONARR_KEY", arr_key("sonarr"))
-            ensure_key("PROWLARR_KEY", arr_key("prowlarr"))
+            if not DRIVE_ONLY:
+                ensure_key("PROWLARR_KEY", arr_key("prowlarr"))
             ensure_key("BAZARR_KEY", bazarr_key)
         steps += [
             ("API keys", keys),
@@ -392,6 +402,8 @@ def main():
             ("Prowlarr", setup_prowlarr),
             ("Seerr", setup_seerr),
         ]
+        if DRIVE_ONLY:  # no torrents here
+            steps = [step for step in steps if step[0] not in ("qBittorrent", "Prowlarr")]
 
     failed = []
     for name, step in steps:
@@ -407,7 +419,7 @@ def main():
     return 0
 
 
-ENV, USER, PASSWORD, EMAIL = {}, "", "", ""
+ENV, USER, PASSWORD, EMAIL, DRIVE_ONLY = {}, "", "", "", False
 
 if __name__ == "__main__":
     sys.exit(main())

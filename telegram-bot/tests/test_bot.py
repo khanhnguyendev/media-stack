@@ -653,6 +653,23 @@ class DriveTest(BotTest):
         self.assertIsNone(bot.add_to_library("movies/Film (2020)"))
         self.assertEqual([m for m, _ in self.fake.changes("Radarr")], ["PUT", "POST"])
 
+    def test_progress_says_when_a_file_is_being_checked(self):
+        copy = {"group": "g"}
+        self.assertNotIn("Checking", bot.copy_progress(copy))
+        file = {"name": "Film/film.mkv", "size": 100, "bytes": 100, "percentage": 100, "speedAvg": 0}
+        stats = {"bytes": 100, "totalBytes": 100, "speed": 0, "transfers": 1, "totalTransfers": 2, "transferring": [file]}
+        self.patch(drive=lambda command, **body: stats)
+        text = bot.copy_progress(copy)
+        self.assertIn("100 B received · 🔍 Checking", text)
+        self.assertIn("🔍 Checking 100 B", text)
+        self.assertNotIn("0 B/s", text)
+
+    def test_large_files_are_checked_while_they_arrive(self):
+        started = []
+        self.patch(drive=lambda command, **body: started.append(body) or {"jobid": 1})
+        bot.start_copy(self.FILM, "g")
+        self.assertEqual(started[0]["_config"]["MultiThreadStreams"], 0)
+
     def test_copy_all(self):
         big = "movies/Raw (2021)"
         self.fake.drive_items += [

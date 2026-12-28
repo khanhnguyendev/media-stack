@@ -229,16 +229,19 @@ if [ "$SKIP_APPS" -eq 0 ]; then
     info "Configuring the apps. The first run waits for each app to start, which takes a few minutes."
     python3 "$STACK_DIR/scripts/configure-apps.py" || APPS_OK=0
 
-    if has_profile downloads && [ -n "$(get_env PROWLARR_KEY)" ] && [ -n "$(get_env BAZARR_KEY)" ]; then
+    if has_profile downloads && [ -n "$(get_env BAZARR_KEY)" ]; then
         # The Prowlarr and Bazarr scripts are PowerShell, so run them in PowerShell's container.
         pwsh() { docker run --rm --network host -v "$STACK_DIR:/stack:ro" mcr.microsoft.com/powershell pwsh -NoProfile -File "$@"; }
-        info "Adding indexers to Prowlarr"
-        pwsh /stack/scripts/add-prowlarr-indexers.ps1 -BaseUrl http://127.0.0.1:9696 || { APPS_OK=0; warn "Adding Prowlarr indexers failed."; }
+        # Not on a DRIVE_ONLY server, which has no Prowlarr.
+        if [ -n "$(get_env PROWLARR_KEY)" ]; then
+            info "Adding indexers to Prowlarr"
+            pwsh /stack/scripts/add-prowlarr-indexers.ps1 -BaseUrl http://127.0.0.1:9696 || { APPS_OK=0; warn "Adding Prowlarr indexers failed."; }
+        fi
         info "Setting up subtitles in Bazarr ($OPT_LANGUAGES)"
         pwsh /stack/scripts/setup-bazarr.ps1 -BaseUrl http://127.0.0.1:6767 -Languages "$OPT_LANGUAGES" || { APPS_OK=0; warn "Setting up Bazarr failed."; }
 
         # A new login only takes effect after a restart.
-        docker restart radarr sonarr prowlarr >/dev/null
+        docker compose restart $(docker compose ps --services | grep -xE "radarr|sonarr|prowlarr") >/dev/null 2>&1
     fi
 
     # Give the dashboard and the Telegram bot the API keys that were just saved to .env.

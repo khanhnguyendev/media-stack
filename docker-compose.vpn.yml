@@ -1,0 +1,45 @@
+# Sends qBittorrent, and nothing else, through a VPN. Without the VPN it has no connection at all.
+# To use it, set COMPOSE_FILE and WIREGUARD_PRIVATE_KEY in .env. See "Use a VPN" in docs/setup-guide.html.
+
+services:
+  gluetun:
+    profiles: ["downloads"]
+    image: qmcgaw/gluetun:v3.41.3
+    container_name: gluetun
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    environment:
+      - TZ=${TZ:-UTC}
+      - VPN_SERVICE_PROVIDER=${VPN_PROVIDER:-protonvpn}
+      - VPN_TYPE=wireguard
+      - WIREGUARD_PRIVATE_KEY=${WIREGUARD_PRIVATE_KEY:?Set WIREGUARD_PRIVATE_KEY in .env}
+      - SERVER_COUNTRIES=${VPN_COUNTRIES:-}
+      # The provider picks the port and can change it, so tell qBittorrent each time.
+      - PORT_FORWARD_ONLY=on
+      - VPN_PORT_FORWARDING=on
+      - VPN_PORT_FORWARDING_UP_COMMAND=/bin/sh /scripts/qbittorrent-port.sh {{PORT}} {{VPN_INTERFACE}}
+      - VPN_PORT_FORWARDING_DOWN_COMMAND=/bin/sh /scripts/qbittorrent-port.sh 0 lo
+    volumes:
+      - gluetun-data:/gluetun
+      - ./gluetun:/scripts:ro
+    ports:
+      - 127.0.0.1:5080:5080
+    networks:
+      default:
+        # qBittorrent shares this container's network, so the other apps find it here.
+        aliases:
+          - qbittorrent
+    restart: unless-stopped
+
+  qbittorrent:
+    network_mode: service:gluetun
+    ports: !reset []
+    depends_on:
+      gluetun:
+        condition: service_healthy
+        restart: true
+
+volumes:
+  gluetun-data:

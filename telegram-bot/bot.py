@@ -10,6 +10,7 @@ downloads for it (SERVER_URL). The PC then also fetches approved requests by its
 what an admin deleted on the server.
 """
 
+import hashlib
 import json
 import os
 import re
@@ -45,6 +46,8 @@ SERVER_URL = os.environ.get("SERVER_URL", "").strip()
 SERVER_PORT = 5060
 
 POLL_SECONDS = 30
+LIVE_SECONDS = 5  # how often the newest /sync list updates itself while something is copied
+LIVE_DRIVE = 60  # how long it uses the same look at Drive, which is slow to list
 BOOT_GRACE = 180  # how long services get to come up before the start message is sent
 OFFLINE_AFTER = 300  # a gap this long between polls means the PC was off or asleep
 SEARCH_WAIT = 1800  # how long an approved request may go without a download before the alert
@@ -146,7 +149,7 @@ def message_body(text, buttons, image=None):
 
 
 def send(chat_id, text, buttons=(), image=None):
-    telegram("sendMessage", chat_id=chat_id, **message_body(text, buttons, image))
+    return telegram("sendMessage", chat_id=chat_id, **message_body(text, buttons, image))
 
 
 # --- Formatting ---------------------------------------------------------------
@@ -1396,6 +1399,7 @@ SUBTITLES = (".srt", ".ass", ".ssa", ".sub", ".idx", ".sup", ".vtt")
 DISK_RESERVE = 5 * 1024**3  # space a copy must leave free
 HEAVY_FILE = 25 * 1024**3
 COPIES = {}  # Drive folder ID -> running copy. The monitor saves it and reports the result.
+QUEUE = []  # titles from "Copy all" that wait for their turn. The monitor saves it and starts them.
 
 
 def drive(command, **body):
@@ -1489,10 +1493,32 @@ def start_copy(path, group):
 SYNC_REFRESH = ("🔄 Refresh", "synclist")
 
 
-def cmd_sync(query):
+def ready_to_copy(folders, query=""):
+    """The titles on Drive that are not on the server, copying or waiting, and how many have no video yet."""
+    ready, no_video = [], 0
+    queued = {item["id"] for item in list(QUEUE)}
+    for folder in sorted(folders.values(), key=lambda f: f["path"].lower()):
+        if folder["path"].count("/") != 1 or query.lower() not in folder["path"].partition("/")[2].lower():
+            continue
+        if not has_video(folder["files"]):
+            no_video += 1
+        elif folder["id"] not in COPIES and folder["id"] not in queued and not_copied(folder["files"]):
+            ready.append(folder)
+    return ready, no_video
+
+
+def is_heavy(folder):
+    return "remux" in folder["path"].lower() or any(
+        num > HEAVY_FILE or path.lower().endswith(".m2ts") or "remux" in path.lower()
+        for path, num in not_copied(folder["files"]).items()
+    )
+
+
+def cmd_sync(query, folders=None):
+    """folders: an earlier result of drive_folders(), to not list Drive again."""
     if not DRIVE_FOLDER_ID:
         return "Google Drive is not set up. See <b>Copy titles from Google Drive</b> in the setup guide."
-    folders = drive_folders()
+    folders = folders or drive_folders()
     if "://" in query:
         link = re.search(r"(?:folders/|[?&]id=)([\w-]{10,})", query)
         folder = folders.get(link[1]) if link else None
@@ -1504,26 +1530,120 @@ def cmd_sync(query):
     if COPIES:
         lines = [f"{escape(drive_title(c['path']))}\n{copy_progress(c)}" for c in list(COPIES.values())]
         parts.append(bold("☁️ Copying now") + "\n" + rows(lines))
-    ready, waiting = [], 0
-    for folder in sorted(folders.values(), key=lambda f: f["path"].lower()):
-        if folder["path"].count("/") != 1 or query.lower() not in folder["path"].partition("/")[2].lower():
-            continue
-        if not has_video(folder["files"]):
-            waiting += 1
-        elif folder["id"] not in COPIES and not_copied(folder["files"]):
-            ready.append(folder)
+    if QUEUE:
+        lines = [f"{n}. {escape(drive_title(item['path']))}" for n, item in enumerate(list(QUEUE), 1)]
+        parts.append(bold("🕒 Waiting for their turn") + "\n" + rows(lines))
+    ready, waiting = ready_to_copy(folders, query)
     if ready:
         lines = [
             f"{n}. {escape(drive_title(f['path']))} · {size(sum(not_copied(f['files']).values()))}"
             for n, f in enumerate(ready, 1)
         ]
         parts.append(bold("☁️ On Drive, not on the server") + "\n" + rows(lines))
-    elif not COPIES:
+    elif not COPIES and not QUEUE:
         parts.append("✅ Nothing new to copy from Drive.")
     if waiting:
         parts.append(f"⏳ {waiting} without a video on Drive yet. The upload may still be running.")
     buttons = [(str(n), f"drive:{f['id']}") for n, f in enumerate(ready[:MAX_ROWS], 1)]
-    return "\n\n".join(parts) + checked(), chunks(buttons, 5) + [[SYNC_REFRESH]]
+    more = []
+    if len(ready) > 1 and not query:
+        more.append([("☁️ Copy all", "copyall")])
+    if QUEUE:
+        more.append([("✖️ Cancel the waiting ones", "copyclear")])
+    return "\n\n".join(parts) + checked(), chunks(buttons, 5) + more + [[SYNC_REFRESH]]
+
+
+LIVE = {}  # chat ID -> the newest /sync list there: its message ID and search text
+LIVE_LOCK = threading.Lock()  # held while a list is edited, so that it can't overwrite what a button shows
+
+
+def follow(chat_id, message_id, query=""):
+    """Keep this /sync list up to date while something is copied or waiting."""
+    with LIVE_LOCK:
+        if (COPIES or QUEUE) and "://" not in query:
+            LIVE[str(chat_id)] = {"message": message_id, "query": query}
+        else:
+            LIVE.pop(str(chat_id), None)
+
+
+def unfollow(chat_id, message_id):
+    with LIVE_LOCK:
+        if LIVE.get(str(chat_id), {}).get("message") == message_id:
+            del LIVE[str(chat_id)]
+
+
+def update_lists(folders=None):
+    """Update every followed list once. When nothing is left to copy, this is the last time."""
+    for chat_id, entry in list(LIVE.items()):
+        done = not COPIES and not QUEUE
+        text, buttons = cmd_sync(entry["query"], None if done else folders)
+        with LIVE_LOCK:
+            if LIVE.get(chat_id) is not entry:
+                continue  # a button or a newer list took over
+            try:
+                telegram(
+                    "editMessageText", chat_id=chat_id, message_id=entry["message"], **message_body(text, buttons)
+                )
+            except urllib.error.HTTPError as error:
+                if error.code not in (400, 403):
+                    raise
+                log("list not updated any more:", error)  # for example because it was deleted
+                done = True
+            if done:
+                del LIVE[chat_id]
+
+
+def keep_lists_live():
+    folders, listed = None, 0
+    while True:
+        time.sleep(LIVE_SECONDS)
+        if not LIVE:
+            folders = None
+            continue
+        try:
+            if not folders or time.time() - listed > LIVE_DRIVE:
+                folders, listed = drive_folders(), time.time()
+            update_lists(folders)
+        except Exception as error:
+            log("updating the /sync list:", error)
+            time.sleep(POLL_SECONDS)  # Telegram also refuses edits that come too fast
+
+
+def copy_all_card():
+    """Everything that can be copied, to confirm before it starts."""
+    ready, _ = ready_to_copy(drive_folders())
+    back = [("☁️ Drive", "synclist")]
+    if not ready:
+        return "✅ Nothing new to copy from Drive." + checked(), [back]
+    needs = [sum(not_copied(f["files"]).values()) for f in ready]
+    heavy = [is_heavy(f) for f in ready]
+    lines = [
+        f"{'⚠️ ' if big else ''}{escape(drive_title(f['path']))} · {size(need)}"
+        for f, need, big in zip(ready, needs, heavy)
+    ]
+    text = bold("☁️ Copy all") + "\n" + rows(lines) + f"\n\n📦 {size(sum(needs))} in total\n💾 {disk_line()}"
+    text += "\n\nThey are copied one after another."
+    if sum(needs) > shutil.disk_usage(MEDIA_DIR).free - DISK_RESERVE:
+        text += "\n\n⚠️ Not everything fits. You get a message for each title that doesn't."
+    buttons = [[(f"☁️ Copy all {len(ready)}", "copyall:yes")]]
+    if any(heavy):
+        text += "\n\n⚠️ Very large or raw disc files may not play smoothly."
+        if not all(heavy):
+            buttons.append([(f"☁️ Only the {heavy.count(False)} without ⚠️", "copyall:light")])
+    return text, buttons + [back]
+
+
+def start_next():
+    """Start the first waiting title that still needs copying. Returns [(path, who, problem)] for the others."""
+    problems = []
+    while QUEUE and not COPIES:
+        item = QUEUE[0]
+        problem = begin_copy(item["id"], item["who"])  # when Drive can't be reached, it stays in the queue
+        if item in QUEUE:
+            QUEUE.remove(item)
+        if problem and problem != ON_SERVER:
+            problems.append((item["path"], item["who"], problem))
+    return problems
 
 
 def drive_card(folder):
@@ -1539,12 +1659,12 @@ def drive_card(folder):
         return head + "✅ Already on the server.", [back]
     videos = sum(path.lower().endswith(VIDEOS) for path in missing)
     text = head + f"📦 {size(sum(missing.values()))}, {videos} videos, {len(missing) - videos} subtitles\n💾 {disk_line()}"
-    heavy = "remux" in folder["path"].lower() or any(
-        num > HEAVY_FILE or path.lower().endswith(".m2ts") or "remux" in path.lower() for path, num in missing.items()
-    )
-    if heavy:
+    if is_heavy(folder):
         text += "\n\n⚠️ This is a very large or raw disc file. It may not play smoothly."
     return text, [[("☁️ Copy to the server", f"copy:{folder['id']}")], back]
+
+
+ON_SERVER = "This is already on the server."
 
 
 def begin_copy(folder_id, who):
@@ -1560,7 +1680,7 @@ def begin_copy(folder_id, who):
         return "There is no video on Drive yet."
     need = sum(not_copied(folder["files"]).values())
     if not need:
-        return "This is already on the server."
+        return ON_SERVER
     if need > shutil.disk_usage(MEDIA_DIR).free - DISK_RESERVE:
         return f"Not enough space: this needs {size(need)}."
     group = f"copy-{folder_id}"
@@ -1687,6 +1807,11 @@ def server_state():
         raise ServiceError(f"Server: {error}") from error
 
 
+def request_key(wanted):
+    """Names a request. The number alone is not enough: a reinstalled server counts from 1 again."""
+    return f"{wanted['id']}:{wanted['kind']}:{wanted['tmdb']}"
+
+
 def as_request(wanted):
     """A request on the server in the form Seerr uses, for the functions that expect one."""
     return {
@@ -1746,6 +1871,132 @@ def fetch_title(wanted):
     return name
 
 
+def compare_titles():
+    """Titles on this PC and on the server, by where their videos are. Raises when either can't be read.
+
+    "both": the server has every video. "here": it has none of them. "part": something in between.
+    "busy": downloading, or still wanted by the server. "other": on this PC, unknown to Radarr and Sonarr.
+    "server": folders that only the server has.
+    """
+    state = server_state()
+    files = state["files"]
+    wanted = {(w["kind"], w["tmdb"]) for w in state["wanted"]}
+    active = {t["hash"] for t in torrents() if t["progress"] < 1}
+    remote = {}
+    for path, num in files.items():
+        folder = "/".join(path.split("/")[:2])
+        remote[folder] = remote.get(folder, 0) + num
+    groups = {name: [] for name in ("both", "here", "part", "busy", "other", "server")}
+    known = set()
+    for app, route, kind in (("Radarr", "movie", "movie"), ("Sonarr", "series", "tv")):
+        for title in api(app, f"/api/v3/{route}"):
+            folder = "/".join(title.get("path", "").rstrip("/").split("/")[-2:])
+            known.add(folder)
+            videos = {p: n for p, n in media_files(title).items() if p.lower().endswith(VIDEOS)}
+            if not videos or not title.get("tmdbId"):
+                continue
+            entry = {
+                "key": f"{kind}:{title['tmdbId']}",
+                "name": f"{'🎬' if kind == 'movie' else '📺'} {titled(title['title'], title.get('year'))}",
+                "size": sum(videos.values()),
+                "own": len(other_files(title)),
+            }
+            if (kind, title["tmdbId"]) in wanted or active and active & set(title_torrents(kind, title)):
+                group = "busy"
+            elif on_server(title, files):
+                group = "both"
+            else:
+                group = "part" if folder in remote else "here"
+            groups[group].append(entry)
+    for kind, icon in DRIVE_KINDS.items():
+        place = os.path.join(MEDIA_DIR, kind)
+        for name in os.listdir(place) if os.path.isdir(place) else ():
+            folder = f"{kind}/{name}"
+            videos = [n for p, n in media_files({"path": folder}).items() if p.lower().endswith(VIDEOS)]
+            if videos and folder not in known:
+                groups["other"].append({"name": f"{icon} {name}", "size": sum(videos)})
+            if videos:
+                remote.pop(folder, None)
+    groups["server"] = [{"name": drive_title(folder), "size": num} for folder, num in remote.items()]
+    for entries in groups.values():
+        entries.sort(key=lambda e: e["name"].lower())
+    return groups, bool(files)
+
+
+def compare_lines(entries, first=None):
+    lines = []
+    for number, entry in enumerate(entries, first or 0):
+        own = " · 📁 has files of your own" if entry.get("own") else ""
+        lines.append((f"{number}. " if first else "• ") + f"{escape(entry['name'])} · {size(entry['size'])}{own}")
+    return rows(lines)
+
+
+COMPARE_REFRESH = ("🔄 Refresh", "compare")
+
+
+def cmd_compare(_):
+    if not SERVER_URL:
+        return "This PC is not connected to a server. See <b>Download at home for a server</b> in the setup guide."
+    groups, server_has_files = compare_titles()
+    parts, buttons, number = [bold("🏠 This PC and ☁️ the server")], [], 1
+    for group, heading in (
+        ("here", "🏠 Only on this PC"),
+        ("both", "✅ On both, can be deleted here"),
+        ("part", "⚠️ Different on the server"),
+        ("busy", "⏳ Downloading or requested"),
+        ("other", "❔ On this PC, but not in Radarr or Sonarr"),
+        ("server", "☁️ Only on the server"),
+    ):
+        entries = groups[group]
+        if not entries:
+            continue
+        head = bold(f"{heading} ({len(entries)}, {size(sum(e['size'] for e in entries))})")
+        choose = group in ("here", "both", "part")
+        parts.append(head + "\n" + compare_lines(entries, number if choose else None))
+        if choose:
+            shown = entries[:MAX_ROWS]
+            buttons += [(str(n), f"delete:{e['key']}") for n, e in enumerate(shown, number)]
+            number += len(shown)
+    if len(parts) == 1:
+        parts.append("There are no videos on either side.")
+    more = []
+    if not server_has_files:
+        parts.append("⚠️ The server has no videos at all, so deleting many titles at once is off.")
+    else:
+        for group, label in (("both", "🗑 Delete what is on both"), ("here", "🗑 Delete what is only here")):
+            if any(not e["own"] for e in groups[group]):
+                more.append([(label, f"cmpask:{group}")])
+    if buttons:
+        parts.append("Tap a number to delete one title on this PC. The server is never changed.")
+    return "\n\n".join(parts) + checked(), chunks(buttons, 5) + more + [[COMPARE_REFRESH]]
+
+
+def compare_batch(group):
+    """What one press may delete: as many titles as a message can show, without those that hold own files."""
+    groups, server_has_files = compare_titles()
+    if not server_has_files:
+        raise ServiceError("Server: it has no videos, so nothing is deleted")
+    batch = [e for e in groups[group] if not e["own"]][:MAX_ROWS]
+    # Changes when any title does, so that only what was shown is deleted.
+    listed = hashlib.sha256(json.dumps([[e["key"], e["size"]] for e in batch]).encode()).hexdigest()[:12]
+    return batch, listed
+
+
+def compare_ask(group):
+    batch, listed = compare_batch(group)
+    if not batch:
+        return None
+    text = f"🗑 {bold(f'Delete these {len(batch)} on this PC?')}\n\n{compare_lines(batch, 1)}\n\n"
+    text += f"💾 {size(sum(e['size'] for e in batch))}\n"
+    if group == "both":
+        text += "☁️ The server has every video and keeps it"
+    else:
+        text += "⚠️ <b>The server has none of these. This may be the only copy.</b>"
+    text += "\n\nTheir torrents are deleted too, and Google Drive for desktop also deletes its copies. This cannot be undone."
+    yes = (f"🗑 Yes, delete {len(batch)}", f"cmpdo:{group}:{listed}:{int(time.time())}")
+    return text, [[yes, ("‹ Keep them", "compare")]]
+
+
 def cmd_health(_):
     lines = [f"{'🟢' if ok else '🔴'} {name}" for name, ok in check_services().items()]
     warnings = []
@@ -1778,12 +2029,15 @@ COMMANDS = {
     "watching": (cmd_watching, "Who is watching what on Jellyfin"),
     "subtitles": (cmd_subtitles, "Titles missing Vietnamese subtitles"),
     "sync": (cmd_sync, "Copy titles from Google Drive: /sync, or /sync and a folder link"),
+    "compare": (cmd_compare, "What is on this PC and on the server, and delete here"),
     "disk": (cmd_disk, "Free disk space and the largest titles"),
     "health": (cmd_health, "Each service and its warnings"),
     "help": (cmd_help, "List of commands"),
 }
 if DRIVE_ONLY:
     del COMMANDS["downloading"]
+if not SERVER_URL:
+    del COMMANDS["compare"]
 
 
 def handle(message):
@@ -1814,7 +2068,9 @@ def handle(message):
             reply = "⚠️ The command failed. See <code>docker logs telegram-bot</code>."
     if isinstance(reply, str):
         reply = (reply, [])
-    send(chat_id, *reply)
+    sent = send(chat_id, *reply)
+    if function is cmd_sync and SYNC_REFRESH in sum(reply[1], []):
+        follow(chat_id, sent["message_id"], words[1].strip() if len(words) > 1 else "")
 
 
 def handle_button(query):
@@ -1839,6 +2095,7 @@ def press(data, message, user):
     """Run one button. Returns text for a pop-up when something needs explaining."""
     action, *args = data.split(":")
     chat_id = message["chat"]["id"]
+    unfollow(chat_id, message["message_id"])  # it may show something else now
 
     def edit(text, buttons, image=None):
         try:
@@ -1857,6 +2114,11 @@ def press(data, message, user):
     def show_downloads():
         reply = cmd_downloading("")
         edit(*((reply, []) if isinstance(reply, str) else reply))
+
+    def show_drive():
+        reply = cmd_sync("")
+        edit(*((reply, []) if isinstance(reply, str) else reply))
+        follow(chat_id, message["message_id"])
 
     def announce(text, buttons=()):
         """Show the result here and tell the other chats."""
@@ -1880,8 +2142,7 @@ def press(data, message, user):
         show_downloads()
         return None
     if action == "synclist":
-        reply = cmd_sync("")
-        edit(*((reply, []) if isinstance(reply, str) else reply))
+        show_drive()
         return None
     if action == "drive":
         folder = drive_folders().get(args[0])
@@ -1896,7 +2157,7 @@ def press(data, message, user):
         return f"You do not have permission to do this. Your user ID: {user['id']}"
     who = user.get("first_name") or str(user["id"])
 
-    if action in ("drop", "swap", "erase") and time.time() - int(args[-1]) > CONFIRM_WAIT:
+    if action in ("drop", "swap", "erase", "cmpdo") and time.time() - int(args[-1]) > CONFIRM_WAIT:
         edit("⌛ This confirmation has expired. Nothing was changed.", [])
         return None
 
@@ -1932,6 +2193,39 @@ def press(data, message, user):
         api("qBittorrent", "/api/v2/transfer/setDownloadLimit", form={"limit": speed * 1024**2})
         log("speed limit", speed, "MB/s by user", user["id"])
         show_downloads()
+        return None
+    if action == "compare":
+        reply = cmd_compare("")
+        edit(*((reply, []) if isinstance(reply, str) else reply))
+        return None
+    if action == "cmpask":
+        card = compare_ask(args[0])
+        if not card:
+            return "There is nothing to delete here any more."
+        edit(*card)
+        return None
+    if action == "cmpdo":
+        batch, listed = compare_batch(args[0])
+        if listed != args[1]:
+            reply = cmd_compare("")
+            edit(*((reply, []) if isinstance(reply, str) else reply))
+            return "Something changed since you were asked. Nothing was deleted."
+        deleted, failed = [], []
+        for entry in batch:
+            try:
+                if delete_title(*entry["key"].split(":"), who):
+                    deleted.append(entry)
+            except ServiceError as error:
+                log(error)
+                failed.append(entry["name"])
+        log("delete on this PC:", [e["key"] for e in deleted], "by user", user["id"])
+        details = [
+            ("💾 Size", size(sum(e["size"] for e in deleted))),
+            ("📋 Titles", ", ".join(e["name"] for e in deleted)),
+            ("☁️ Server", "Not changed"),
+            ("⚠️ Failed", ", ".join(failed)),
+        ]
+        announce(notice("🗑 DELETED ON THIS PC", f"{len(deleted)} titles", who, None, details), [[COMPARE_REFRESH]])
         return None
     if action == "delete":
         card = delete_card(*args)
@@ -1972,6 +2266,26 @@ def press(data, message, user):
         details = [("📦 Size", size(copy["size"]))]
         announce(notice("☁️ COPY STARTED", drive_title(copy["path"]), who, None, details), [[SYNC_REFRESH]])
         return None
+    if action == "copyall":
+        if not args:
+            edit(*copy_all_card())
+            return None
+        ready, _ = ready_to_copy(drive_folders())
+        if args[0] == "light":
+            ready = [f for f in ready if not is_heavy(f)]
+        if not ready:
+            return "There is nothing left to copy."
+        QUEUE.extend({"id": f["id"], "path": f["path"], "who": who} for f in ready)
+        log("copy all from Drive:", len(ready), "titles by user", user["id"])
+        need = sum(sum(not_copied(f["files"]).values()) for f in ready)
+        details = [("📦 Size", size(need)), ("ℹ️ Order", "One after another")]
+        announce(notice("☁️ COPY STARTED", f"{len(ready)} titles", who, None, details), [[SYNC_REFRESH]])
+        return None  # the monitor starts the first one
+    if action == "copyclear":
+        QUEUE.clear()
+        log("waiting copies cancelled by user", user["id"])
+        show_drive()
+        return "Cancelled. A copy that is already running goes on."
     if action == "adopt":
         folder = drive_folders().get(args[0])
         if not folder:
@@ -2080,6 +2394,8 @@ class Monitor:
         # The same object, so that a copy started from a button is saved with the state.
         COPIES.update(self.state.get("copies", {}))
         self.state["copies"] = COPIES
+        QUEUE[:] = self.state.get("copy_queue", [])
+        self.state["copy_queue"] = QUEUE
         DELETED[:] = self.state.get("deleted", [])
         self.state["deleted"] = DELETED
         self.identified = {}  # folder on Drive -> TMDB ID
@@ -2305,6 +2621,7 @@ class Monitor:
                         "movie": pick(record.get("movie"), "title", "year", "tmdbId"),
                         "series": pick(record.get("series"), "title", "year", "tmdbId"),
                         "episode": pick(record.get("episode"), "seasonNumber", "episodeNumber"),
+                        "path": (record.get("data") or {}).get("importedPath"),
                     }
                 )
         for key in [k for k, g in groups.items() if now - g["updated"] >= GROUP_QUIET]:
@@ -2338,6 +2655,21 @@ class Monitor:
         folders by itself.
         """
         now = time.time()
+        if SERVER_URL:
+            # People watch on the server: check_server announces it once the videos are there.
+            self.state.setdefault("not_on_server", []).append(
+                {
+                    "info": info,
+                    "last": last,
+                    "who": requested_by(info),  # the request is closed by the time it is copied
+                    "paths": [r["path"].partition("/downloads/")[2] for r in group["records"] if r.get("path")],
+                }
+            )
+            try:
+                api("Jellyfin", "/Library/Refresh", body={})
+            except ServiceError as error:
+                log(error)
+            return True
         if "scanned" not in group:
             api("Jellyfin", "/Library/Refresh", body={})
             group["scanned"] = now
@@ -2359,23 +2691,52 @@ class Monitor:
         self.send_import(info, last, jellyfin_id)
         return True
 
-    def send_import(self, info, last, jellyfin_id):
+    def announce_on_server(self, files):
+        """Say that an import can be watched once the server has every video of it."""
+        waiting = []
+        for entry in self.state.get("not_on_server", []):
+            info, title = entry["info"], None
+            here = {path: os.path.join(MEDIA_DIR, path) for path in entry["paths"]}
+            if here and all(
+                path in files and (not os.path.exists(place) or os.path.getsize(place) == files[path])
+                for path, place in here.items()
+            ):
+                ready = True
+            else:
+                title = managed(info["type"], info["tmdb"]) if info["tmdb"] else None
+                if not title:
+                    continue  # deleted here before it was copied
+                # Files can be renamed or replaced after the import, so then look at the whole title.
+                changed = not here or not all(os.path.exists(place) for place in here.values())
+                ready = changed and on_server(title, files)
+            if ready:
+                self.send_import(info, entry["last"], None, entry["who"])
+            else:
+                waiting.append(entry)
+        self.state["not_on_server"] = waiting
+
+    def send_import(self, info, last, jellyfin_id, server_for=None):
+        """server_for: who asked for it, when it is the server that has it."""
         details = [("🎞 Quality", info["quality"]), ("📄 Release", last["sourceTitle"])]
         header, image, links = "🍿 READY TO WATCH", None, ""
-        if not jellyfin_id:
+        if server_for:
+            details.append(("☁️ Server", "Has every video of this"))
+        elif not jellyfin_id:
             header = "📥 ADDED TO THE LIBRARY"
             details.append(("⚠️ Status", "Jellyfin does not list it yet. See /library."))
         if info["tmdb"]:
             try:
                 seerr = api("Seerr", f"/api/v1/{info['type']}/{info['tmdb']}")
                 image = poster(seerr)
+                if server_for:
+                    seerr = seerr | {"mediaInfo": None}  # no link to Jellyfin on this PC
                 links = "\n" + title_links(info["type"], info["tmdb"], seerr, jellyfin_id)
             except ServiceError as error:
                 log(error)
         if jellyfin_id and not links:
             links = f'\n🔗 <a href="{escape(watch_link(jellyfin_id))}">▶️ Watch</a>'
-        text = notice(header, full_title(info), requested_by(info), last["date"], details)
-        self.notify(text + links, [], image)
+        who, moment = (server_for, None) if server_for else (requested_by(info), last["date"])
+        self.notify(notice(header, full_title(info), who, moment, details) + links, [], image)
 
     def check_imports(self):
         stuck = {}
@@ -2522,6 +2883,8 @@ class Monitor:
                 buttons = [[("🔁 Try to add it again", f"adopt:{folder_id}")]]
             self.notify(notice("✅ COPIED FROM DRIVE", title, copy["who"], None, details), buttons)
             api("Jellyfin", "/Library/Refresh", body={})
+        for path, who, problem in start_next():
+            self.notify(notice("❌ NOT COPIED", drive_title(path), who, None, [("⚠️ Problem", problem)]))
 
     def check_drive(self):
         """On a server that does not download: offer to copy a requested title once it is on Drive."""
@@ -2533,7 +2896,8 @@ class Monitor:
         seen, before = {}, self.state.get("drive", {})
         for folder_id, folder in (drive_folders() if wanted else {}).items():
             path, missing = folder["path"], not_copied(folder["files"])
-            if path.count("/") != 1 or folder_id in COPIES or not has_video(missing):
+            waiting = any(item["id"] == folder_id for item in QUEUE)
+            if path.count("/") != 1 or folder_id in COPIES or waiting or not has_video(missing):
                 continue
             place, name = path.split("/")
             kind = "movie" if place == "movies" else "tv"
@@ -2576,6 +2940,7 @@ class Monitor:
         self.follow_deletions(needs["deleted"])
         WANTED[:] = needs["wanted"]
         self.fetch_wanted(now)
+        self.announce_on_server(needs["files"])
         self.offer_cleanup(needs["files"])
 
     def follow_deletions(self, orders):
@@ -2609,8 +2974,8 @@ class Monitor:
         fetched = self.state.setdefault("fetched", [])
         failed = self.state.setdefault("not_fetched", {})
         for wanted in WANTED:
-            key = str(wanted["id"])
-            if wanted["id"] in fetched or now < self.fetch_after.get(key, 0):
+            key = request_key(wanted)
+            if key in fetched or now < self.fetch_after.get(key, 0):
                 continue
             icon = "🎬" if wanted["kind"] == "movie" else "📺"
             try:
@@ -2620,11 +2985,11 @@ class Monitor:
                 self.fetch_after[key] = now + FETCH_RETRY
                 failed[key] = [f"{icon} TMDB {wanted['tmdb']}", wanted["who"], str(error)[:300]]
                 continue
-            fetched.append(wanted["id"])
+            fetched.append(key)
             seasons = ", ".join(map(str, wanted["seasons"])) or None
             details = [("📌 Seasons", seasons), ("🔎 Next", "Radarr or Sonarr looks for a download")]
             self.notify(notice("🏠 REQUEST FROM THE SERVER", f"{icon} {name}", wanted["who"], None, details))
-        still = {str(w["id"]) for w in WANTED if w["id"] not in fetched}
+        still = {request_key(w) for w in WANTED} - set(fetched)
         self.state["not_fetched"] = failed = {k: v for k, v in failed.items() if k in still}
         problems = {
             key: ("⚠️ REQUEST NOT FETCHED", title, who, [("⚠️ Problem", text), ("🔎 Next", "Trying again")], None)
@@ -2635,7 +3000,7 @@ class Monitor:
         queued = [describe(group) for app in INCLUDES for group in arr_queue(app).values()]
         missing = {}
         for wanted in WANTED:
-            if wanted["id"] not in fetched:
+            if request_key(wanted) not in fetched:
                 continue
             problem = search_problem(as_request(wanted), queued)
             if problem and problem["kind"] == "missing":
@@ -2646,7 +3011,7 @@ class Monitor:
                     ("📊 Status", problem["text"]),
                     ("🔧 Fix", f"{app} on this PC > open the title > Interactive Search shows why"),
                 ]
-                missing[str(wanted["id"])] = ("🔍 NO DOWNLOAD FOUND", name, wanted["who"], details, None)
+                missing[request_key(wanted)] = ("🔍 NO DOWNLOAD FOUND", name, wanted["who"], details, None)
         self.alert("wanted", missing, after=SEARCH_WAIT)
 
     def offer_cleanup(self, files):
@@ -2702,6 +3067,7 @@ if __name__ == "__main__":
         raise SystemExit("Set TELEGRAM_TOKEN in .env")
     if CHAT_IDS:
         threading.Thread(target=Monitor().run, daemon=True).start()
+        threading.Thread(target=keep_lists_live, daemon=True).start()
         if DRIVE_ONLY:
             server = ThreadingHTTPServer(("", SERVER_PORT), ServerHandler)
             threading.Thread(target=server.serve_forever, daemon=True).start()

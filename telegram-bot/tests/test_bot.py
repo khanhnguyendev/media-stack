@@ -133,6 +133,7 @@ class FakeServices:
 
     def telegram(self, method, http_timeout=15, **body):
         self.messages.append((method, body))
+        return {"message_id": 9}
 
     def changes(self, service=None):
         return [(m, p) for s, m, p, _, _ in self.calls if service in (None, s)]
@@ -193,6 +194,8 @@ class BotTest(unittest.TestCase):
             GENRES={},
             RETRIED=set(),
             COPIES={},
+            QUEUE=[],
+            LIVE={},
             DELETED=[],
             WANTED=[],
             DRIVE_ONLY=False,
@@ -650,14 +653,96 @@ class DriveTest(BotTest):
         self.assertIsNone(bot.add_to_library("movies/Film (2020)"))
         self.assertEqual([m for m, _ in self.fake.changes("Radarr")], ["PUT", "POST"])
 
+    def test_copy_all(self):
+        big = "movies/Raw (2021)"
+        self.fake.drive_items += [
+            drive_item(big), drive_item(big + "/raw.m2ts", 50), drive_item("movies/Zed (2022)"),
+            drive_item("movies/Zed (2022)/zed.mkv", 20),
+        ]  # fmt: skip
+        self.command("/sync")
+        self.press(self.button("Copy all"))
+        text = self.last()["text"]
+        for part in ("⚠️ 🎬 Raw (2021) · 50 B", "Zed (2022) · 20 B", "1 KB in total"):
+            self.assertIn(part, text)
+        self.button("Copy all 3")
+        light = self.button("Only the 2 without")
+        self.assertIn("permission", self.press(light, user=GUEST))
+        self.assertEqual(bot.QUEUE, [])
+        self.press(light)
+        self.assertIn("2 titles", self.last()["text"])
+        self.sent()
+        self.assertEqual(self.fake.copied, ["gdrive:" + self.FILM])
+        self.command("/sync")
+        self.assertIn("Waiting for their turn</b>", self.last()["text"])
+        self.assertNotIn("Copy all", str(self.last()["reply_markup"]))  # only Raw is left
+
+        self.monitor.save()  # the queue survives a restart
+        bot.QUEUE.clear()
+        self.monitor = bot.Monitor()
+        self.sent()
+        self.assertEqual(len(self.fake.copied), 1)
+        self.fake.jobs[1].update(finished=True, success=True)
+        self.sent()
+        self.assertEqual(self.fake.copied[1:], ["gdrive:movies/Zed (2022)"])
+        self.assertEqual(bot.QUEUE, [])
+
+    def test_list_updates_itself_while_copying(self):
+        self.command("/sync")
+        self.assertEqual(bot.LIVE, {})  # nothing is copied, so nothing changes
+        self.press("copyall:yes")
+        self.sent()
+        self.command("/sync")
+        self.assertEqual(bot.LIVE["1"]["message"], 9)
+        folders = bot.drive_folders()
+        self.fake.messages.clear()
+        with mock.patch.object(bot, "drive_folders", side_effect=AssertionError("Drive is listed too often")):
+            bot.update_lists(folders)
+        method, body = self.fake.messages[-1]
+        self.assertEqual((method, body["message_id"]), ("editMessageText", 9))
+        self.assertIn("Copying now", body["text"])
+        self.press("copyall")  # the same message shows something else now
+        self.fake.messages.clear()
+        bot.update_lists(folders)
+        self.assertEqual(self.fake.messages, [])
+        self.press("synclist")
+        self.fake.jobs[1].update(finished=True, success=True)
+        self.sent()
+        bot.update_lists(folders)
+        self.assertNotIn("Copying now", self.last()["text"])
+        self.assertEqual(bot.LIVE, {})
+
+    def test_list_stops_updating_when_its_message_is_gone(self):
+        self.press("copyall:yes")
+        self.sent()
+        self.command("/sync")
+        gone = bot.urllib.error.HTTPError("", 400, "message to edit not found", {}, None)
+        with mock.patch.object(bot, "telegram", side_effect=gone):
+            bot.update_lists(bot.drive_folders())
+        self.assertEqual(bot.LIVE, {})
+
+    def test_copy_all_can_be_cancelled_and_reports_problems(self):
+        self.fake.drive_items += [drive_item("movies/Zed (2022)"), drive_item("movies/Zed (2022)/zed.mkv", 20)]
+        self.press("copyall:yes")
+        self.sent()
+        self.assertIn("permission", self.press("copyclear", user=GUEST))
+        self.assertIn("Cancelled", self.press("copyclear"))
+        self.fake.jobs[1].update(finished=True, success=True)
+        self.sent()
+        self.assertEqual(len(self.fake.copied), 1)
+        self.patch(DISK_RESERVE=10**18)
+        self.press("copyall:yes")
+        texts = self.sent()
+        self.assertTrue(texts)
+        self.assertTrue(all("NOT COPIED" in text and "Not enough space" in text for text in texts))
+        self.assertEqual(bot.QUEUE, [])
+
     def test_no_space(self):
         self.patch(DISK_RESERVE=10**18)
         self.assertIn("Not enough space", self.press("copy:" + self.FILM_ID))
         self.assertEqual(self.fake.copied, [])
 
 
-class LinkTest(BotTest):
-    """A server that does not download, and the PC that downloads for it."""
+class LinkHelpers(BotTest):
 
     FILM = "movies/Example Movie (2020)"
 
@@ -692,6 +777,10 @@ class LinkTest(BotTest):
         self.needs["deleted"].append(
             {"id": number, "kind": "movie", "tmdb": 100, "name": "🎬 Example Movie (2020)", "who": "Alex"}
         )
+
+
+class LinkTest(LinkHelpers):
+    """A server that does not download, and the PC that downloads for it."""
 
     def test_server_never_uses_qbittorrent(self):
         self.patch(DRIVE_ONLY=True)
@@ -812,6 +901,38 @@ class LinkTest(BotTest):
         self.fake.movies = [self.film | {"hasFile": False, "monitored": True, "isAvailable": True}]
         self.assertIn("NO DOWNLOAD FOUND", self.look()[1])
 
+    def test_pc_says_ready_only_when_the_server_has_the_import(self):
+        self.want()
+        self.monitor.state["fetched"] = ["11:movie:100"]
+        bot.WANTED[:] = self.needs["wanted"]
+        self.patch(GROUP_QUIET=0, SERVER_URL="http://link", SEARCH_WAIT=10**6)
+        path = self.FILM + "/film.mkv"
+        self.fake.movies = [self.film]
+        self.write(path, 1000)
+        imported = {"eventType": "downloadFolderImported", "date": "2020-01-01T00:00:00Z", "sourceTitle": "x"}
+        self.monitor.state["history_Radarr"] = 0
+        self.fake.history["Radarr"] = [movie_record(**imported, data={"importedPath": "/downloads/" + path})]
+        self.fake.jellyfin = [{"Id": "j1", "Type": "Movie", "Name": "Example Movie", "ProviderIds": {"Tmdb": "100"}}]
+        self.monitor.check_history()
+        self.assertEqual(self.sent(), [])
+        self.assertEqual(self.look(), [])
+        self.needs["files"] = {path: 999}  # not complete
+        self.assertEqual(self.look(), [])
+        self.monitor.save()  # waiting survives a restart
+        self.monitor = bot.Monitor()
+        self.needs = {"wanted": [], "files": {path: 1000}, "deleted": []}
+        ready = [text for text in self.look() if "READY TO WATCH" in text]
+        self.assertEqual(len(ready), 1)
+        self.assertIn("Alex", ready[0])
+        self.assertNotIn("▶️ Watch", ready[0])
+        self.assertFalse([text for text in self.look() if "READY TO WATCH" in text])
+
+    def test_pc_forgets_an_import_that_was_deleted_before_it_was_copied(self):
+        entry = {"info": {"type": "movie", "tmdb": 100}, "last": {}, "who": "Alex", "paths": [self.FILM + "/film.mkv"]}
+        self.monitor.state["not_on_server"] = [entry]
+        self.assertEqual(self.look(), [])
+        self.assertEqual(self.monitor.state["not_on_server"], [])
+
     def test_pc_offers_to_delete_what_the_server_has(self):
         self.fake.movies = [self.film]
         self.write(self.FILM + "/film.mkv", 1000)
@@ -894,6 +1015,88 @@ class LinkTest(BotTest):
         self.monitor.check_server()
         self.assertIn("SERVER NOT REACHABLE", self.sent()[0])
         self.assertEqual(self.fake.calls, [])
+
+
+class CompareTest(LinkHelpers):
+    """/compare on the PC that downloads."""
+
+    def setUp(self):
+        super().setUp()
+        self.patch(SERVER_URL="http://link", server_state=lambda: json.loads(json.dumps(self.needs)))
+        self.patch(COMMANDS=bot.COMMANDS | {"compare": (bot.cmd_compare, "")})
+        self.fake.movies = [self.film]
+        self.write(self.FILM + "/film.mkv", 1000)
+        self.needs["files"] = {"movies/Server <1> (2001)/s.mkv": 7}
+
+    def text(self):
+        self.command("/compare")
+        return self.last()["text"]
+
+    def buttons(self):
+        return str(self.last()["reply_markup"])
+
+    def test_groups(self):
+        self.write("movies/By hand (2002)/x.mkv", 5)
+        text = self.text()
+        for part in (
+            "Only on this PC (1, 1000 B)</b>\n1. 🎬 Example Movie (2020)", "not in Radarr or Sonarr (1, 5 B)",
+            "Only on the server (1, 7 B)</b>\n• 🎬 Server &lt;1&gt; (2001)",
+        ):  # fmt: skip
+            self.assertIn(part, text)
+        self.needs["files"][self.FILM + "/film.mkv"] = 999
+        self.assertIn("Different on the server (1", self.text())
+        self.assertNotIn("cmpask", self.buttons())
+        self.needs["files"][self.FILM + "/film.mkv"] = 1000
+        self.assertIn("On both, can be deleted here (1", self.text())
+        self.want()
+        self.assertIn("Downloading or requested (1", self.text())
+        self.assertNotIn("delete:", self.buttons())
+
+    def test_a_download_is_busy(self):
+        self.fake.torrents = [torrent()]
+        self.fake.history["Radarr"] = [movie_record()]
+        self.assertIn("Downloading or requested (1", self.text())
+
+    def test_delete_many(self):
+        self.text()
+        ask = self.button("only here")
+        self.assertIn("permission", self.press(ask, user=GUEST))
+        self.press(ask)
+        self.assertIn("may be the only copy", self.last()["text"])
+        self.assertEqual(self.fake.calls, [])
+        yes = self.button("Yes, delete 1")
+        self.write(self.FILM + "/extra.mkv", 5)
+        self.assertIn("Nothing was deleted", self.press(yes))
+        self.assertEqual(self.fake.calls, [])
+        self.press(ask)
+        self.press(self.button("Yes, delete 1"))
+        self.assertIn("DELETED ON THIS PC", self.fake.messages[-2][1]["text"])
+        self.assertEqual(self.fake.movies, [])
+
+    def test_old_confirmation(self):
+        self.press("cmpask:here")
+        yes = self.button("Yes, delete 1")
+        self.press(yes.rsplit(":", 1)[0] + ":1000")
+        self.assertIn("expired", self.last()["text"])
+        self.assertEqual(self.fake.calls, [])
+
+    def test_nothing_many_when_the_server_is_empty_or_off(self):
+        self.press("cmpask:here")
+        yes = self.button("Yes, delete 1")
+        self.needs["files"] = {}
+        self.assertIn("no videos at all", self.text())
+        self.assertNotIn("cmpask", self.buttons())
+        self.assertIn("nothing is deleted", self.press(yes))
+        self.patch(server_state=mock.Mock(side_effect=bot.ServiceError("Server: off")))
+        self.assertIn("Server: off", self.press(yes))
+        self.assertIn("Could not get data", self.text())
+        self.assertEqual(self.fake.calls, [])
+
+    def test_own_files_are_left_out(self):
+        self.write(self.FILM + "/work/notes.md", 1)
+        self.assertIn("files of your own", self.text())
+        self.assertNotIn("cmpask", self.buttons())
+        self.assertIn("nothing to delete", self.press("cmpask:here"))
 
 
 class MonitorTest(BotTest):

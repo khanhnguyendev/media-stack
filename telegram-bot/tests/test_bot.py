@@ -799,6 +799,13 @@ class LinkTest(BotTest):
         self.monitor.fetch_after.clear()
         self.assertIn("REQUEST FROM THE SERVER", self.look()[0])
 
+    def test_pc_fetches_from_a_reinstalled_server_that_counts_from_1_again(self):
+        self.monitor.state["fetched"] = [1, "1:movie:999"]
+        self.fake.lookup = [MOVIE]
+        self.want(id=1)
+        self.assertIn("REQUEST FROM THE SERVER", self.look()[0])
+        self.assertEqual([t for t in self.look() if "REQUEST FROM" in t], [])
+
     def test_pc_reports_when_nothing_is_found(self):
         self.patch(SEARCH_WAIT=0)
         self.want()

@@ -1687,6 +1687,11 @@ def server_state():
         raise ServiceError(f"Server: {error}") from error
 
 
+def request_key(wanted):
+    """Names a request. The number alone is not enough: a reinstalled server counts from 1 again."""
+    return f"{wanted['id']}:{wanted['kind']}:{wanted['tmdb']}"
+
+
 def as_request(wanted):
     """A request on the server in the form Seerr uses, for the functions that expect one."""
     return {
@@ -2609,8 +2614,8 @@ class Monitor:
         fetched = self.state.setdefault("fetched", [])
         failed = self.state.setdefault("not_fetched", {})
         for wanted in WANTED:
-            key = str(wanted["id"])
-            if wanted["id"] in fetched or now < self.fetch_after.get(key, 0):
+            key = request_key(wanted)
+            if key in fetched or now < self.fetch_after.get(key, 0):
                 continue
             icon = "🎬" if wanted["kind"] == "movie" else "📺"
             try:
@@ -2620,11 +2625,11 @@ class Monitor:
                 self.fetch_after[key] = now + FETCH_RETRY
                 failed[key] = [f"{icon} TMDB {wanted['tmdb']}", wanted["who"], str(error)[:300]]
                 continue
-            fetched.append(wanted["id"])
+            fetched.append(key)
             seasons = ", ".join(map(str, wanted["seasons"])) or None
             details = [("📌 Seasons", seasons), ("🔎 Next", "Radarr or Sonarr looks for a download")]
             self.notify(notice("🏠 REQUEST FROM THE SERVER", f"{icon} {name}", wanted["who"], None, details))
-        still = {str(w["id"]) for w in WANTED if w["id"] not in fetched}
+        still = {request_key(w) for w in WANTED} - set(fetched)
         self.state["not_fetched"] = failed = {k: v for k, v in failed.items() if k in still}
         problems = {
             key: ("⚠️ REQUEST NOT FETCHED", title, who, [("⚠️ Problem", text), ("🔎 Next", "Trying again")], None)
@@ -2635,7 +2640,7 @@ class Monitor:
         queued = [describe(group) for app in INCLUDES for group in arr_queue(app).values()]
         missing = {}
         for wanted in WANTED:
-            if wanted["id"] not in fetched:
+            if request_key(wanted) not in fetched:
                 continue
             problem = search_problem(as_request(wanted), queued)
             if problem and problem["kind"] == "missing":
@@ -2646,7 +2651,7 @@ class Monitor:
                     ("📊 Status", problem["text"]),
                     ("🔧 Fix", f"{app} on this PC > open the title > Interactive Search shows why"),
                 ]
-                missing[str(wanted["id"])] = ("🔍 NO DOWNLOAD FOUND", name, wanted["who"], details, None)
+                missing[request_key(wanted)] = ("🔍 NO DOWNLOAD FOUND", name, wanted["who"], details, None)
         self.alert("wanted", missing, after=SEARCH_WAIT)
 
     def offer_cleanup(self, files):
